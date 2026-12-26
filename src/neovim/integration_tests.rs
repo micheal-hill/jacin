@@ -969,3 +969,40 @@ fn reedit_puts_the_line_and_commit_replaces_it() {
 
     probe.shutdown();
 }
+
+/// The text of a field takes the place of an empty buffer. It can't be
+/// undone away, and the commit key asks to write it and keeps the buffer.
+#[test]
+#[ignore]
+fn a_fields_text_is_loaded_and_written() {
+    let mut probe = Probe::spawn(false);
+
+    probe.nvim.hold();
+    // Typed while the text is being loaded
+    assert!(probe.nvim.push_key(1, "x", Mode::Normal).is_empty());
+    let field = Reedit::whole_field("one two\nthree".into(), 4);
+    let events = probe.nvim.release(Some(field), probe.model.view.mode);
+    probe.apply(events);
+    probe.wait_buffer("one wo\nthree");
+
+    probe.keys(&["u", "u", "u"]);
+    probe.wait_buffer("one two\nthree");
+    probe.keys(&["j", "x"]);
+    probe.wait_buffer("one two\nthre");
+
+    let msgs = probe.key("<C-CR>");
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, FromNeovim::WriteField(text) if text == "one two\nthre")),
+        "expected WriteField, got {msgs:?}"
+    );
+    probe.nvim.written("one two\nthre".into());
+    let events = probe.nvim.release(None, probe.model.view.mode);
+    probe.apply(events);
+    // Still there, to go on editing, and undo still works
+    probe.key("u");
+    probe.wait_buffer("one two\nthree");
+    assert_eq!(probe.nvim.reedit_text().unwrap().text, "one two\nthre");
+
+    probe.shutdown();
+}

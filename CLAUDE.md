@@ -33,6 +33,7 @@ src/
   coordinator.rs             # apply_effects, IME toggle, popup coordination
   config.rs                  # Config file loading (TOML), keybind defaults
   control.rs                 # Control socket: jacin toggle/on/off/status
+  field.rs                   # FieldHelper: child process that reads and selects the whole field, Requests (pure)
   reedit.rs                  # Reedit: the line with the text cursor from surrounding text, its replacement (pure)
   state/
     wayland.rs               # WaylandState (protocol handles, serial, virtual keyboard)
@@ -78,6 +79,7 @@ tests/fixtures/              # FromNeovim message sequences replayed through Mod
 - **Display**: popup renders the window grid from ext_multigrid events (`Screen`/`WindowView`); the app gets no preedit; Neovim is started with `g:jacin = 1` for user config
 - **Multiline**: `<CR>` is a native newline; commit key joins all lines with `\n`; IME off commits the `nvim_buf_attach` mirror (`BufferMirror`); `<CR>`/`<BS>`/commit pass through only when the whole buffer is empty
 - **Re-edit**: reedit key (opt-in, empty buffer) takes the line with the text cursor from the latest `surrounding_text`; commit replaces it with `delete_surrounding_text` + `commit_string` in one commit; unchanged or emptied sends nothing
+- **Field helper**: `JACIN_FIELD_HELPER` (opt-in) loads the whole field on IME on and selects the changed parts on commit/IME off; keys are held meanwhile
 - **Config**: TOML at `~/.config/jacin/config.toml` — commit and reedit keybinds, font, startinsert, recording_blink, stash_register, popup opacity, focus mode size (required for focus mode) (unknown keys are ignored)
 - **Colors**: the popup follows the colorscheme (`default_colors_set`, `hl_group_set`); built-in One Dark-like colors only where Neovim sets none
 

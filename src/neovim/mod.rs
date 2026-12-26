@@ -31,7 +31,7 @@ use redraw::Redraw;
 use rpc::{Message, Rpc};
 
 pub use mode::Mode;
-pub use process::ReadStatus;
+pub use process::{NvimProcess as ChildPipes, ReadStatus};
 pub use protocol::{FromNeovim, GridCell, GridEvent, HlAttr, PumAnchor};
 pub use rpc::DecodeError;
 
@@ -249,6 +249,22 @@ impl Neovim {
         self.run(cmds)
     }
 
+    /// Hold keys until `release`: the field's text is being loaded or written
+    pub fn hold(&mut self) {
+        self.keys.hold();
+    }
+
+    /// Handle the held keys, after putting `reedit` in the buffer, if any
+    pub fn release(&mut self, reedit: Option<Reedit>, mode: Mode) -> Vec<FromNeovim> {
+        let cmds = self.keys.release(reedit, &Ctx { mode });
+        self.run(cmds)
+    }
+
+    /// The text field holds `text` now
+    pub fn written(&mut self, text: String) {
+        self.keys.written(text);
+    }
+
     /// The text being re-edited, if any
     pub fn reedit_text(&self) -> Option<&Reedit> {
         self.keys.reedit()
@@ -378,7 +394,14 @@ impl Neovim {
                     lines,
                     cursor: (row, col),
                 } => {
-                    self.unanswered += 2;
+                    self.unanswered += 4;
+                    // Without undo levels the change can't be undone: `u`
+                    // must not empty the buffer, and with it the text field
+                    self.request(
+                        "nvim_command",
+                        vec!["setlocal undolevels=-1".into()],
+                        Pending::Unanswered("undolevels"),
+                    );
                     self.request(
                         "nvim_buf_set_lines",
                         vec![
@@ -389,6 +412,12 @@ impl Neovim {
                             Value::Array(lines.into_iter().map(Value::from).collect()),
                         ],
                         Pending::Unanswered("nvim_buf_set_lines"),
+                    );
+                    // -123456: back to the global value
+                    self.request(
+                        "nvim_command",
+                        vec!["setlocal undolevels=-123456".into()],
+                        Pending::Unanswered("undolevels"),
                     );
                     self.request(
                         "nvim_win_set_cursor",

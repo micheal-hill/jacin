@@ -25,6 +25,10 @@ pub struct Reedit {
     pub before: usize,
     /// Bytes of the line after the text cursor
     pub after: usize,
+    /// The field's whole text, from the field helper, which also writes it
+    /// back (see `field.rs`)
+    #[serde(default)]
+    pub whole_field: bool,
 }
 
 impl Reedit {
@@ -56,7 +60,18 @@ impl Reedit {
             text: text[start..end].to_string(),
             before: cursor - start,
             after: end - cursor,
+            whole_field: false,
         })
+    }
+
+    /// The whole text of a field, with the text cursor at a byte offset
+    pub fn whole_field(text: String, cursor: usize) -> Self {
+        Self {
+            before: cursor,
+            after: text.len() - cursor,
+            text,
+            whole_field: true,
+        }
     }
 
     /// The text as buffer lines
@@ -90,6 +105,7 @@ mod tests {
             text: text.into(),
             before,
             after: text.len() - before,
+            whole_field: false,
         })
     }
 

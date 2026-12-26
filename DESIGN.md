@@ -256,7 +256,7 @@ whenever the mode is the command line.
 
 - The app gets no preedit content; text appears in the app only on commit. An empty preedit is still sent whenever the IME is enabled, because applications such as Firefox only report the cursor rectangle in response to a preedit update, and the compositor otherwise places the popup at the previously focused field
 - UnifiedPopup renders Neovim's window grid — the normal window that last had the cursor, with floats such as nvim-cmp menus overlaid; a float opened with focus keeps the window as the text and gets the cursor — with a thin strip in the mode's color along its left edge (insert blends into the border; the text never moves when the mode changes). Below it, a panel shown only when it has something: the recording indicator (`● @q`), a header row (command line, else `showcmd`), a message row, and the candidate bar (unnumbered: they are picked with Neovim's keys, not digits)
-- The candidate bar is one row of fixed width with the candidates side by side, page by page (the page with the selection, and its position such as `3/12` at the right when not all fit). It stays while the IME is on, even empty, so the popup keeps its size as candidates come and go (near the bottom of the screen the compositor would otherwise move it above and below the cursor). Focus mode draws the buffer's menu on the screen instead; the bar shows only the command line's
+- The candidate bar is one row of fixed width with the candidates side by side, page by page (the page with the selection, and its position such as `3/12` at the right when not all fit). It is only there with candidates. Focus mode draws the buffer's menu on the screen instead; the bar shows only the command line's
 - While the command line is shown, only its own completion (`popupmenu_show` grid −1) is listed: a buffer's menu can't be used from a prompt such as `confirm()`, whose question and prompt must stay visible
 - A candidate is highlighted only when Neovim reports one selected (none with `'completeopt'` noselect)
 - A message stays while the command line is shown (it may be a prompt's question) and for 2 seconds after, or 2 seconds otherwise
@@ -319,6 +319,31 @@ compositor places each one near the text cursor on its own, so a second
 surface (e.g. for candidates) cannot be positioned relative to the first. The
 mode strip, window grid and panel share one popup laid out by
 `layout.rs`.
+
+### Loading the whole field through a helper
+
+`surrounding_text` isn't always there: Sway doesn't pass on Chromium's, and
+terminals send none. With `JACIN_FIELD_HELPER` set, a child process reads the
+field and selects the parts to replace (`field.rs`); jacin only inserts text
+over the selection (`commit_string`) or deletes it (BackSpace on the virtual
+keyboard). The protocol is in the README. Without the variable nothing below
+applies.
+
+- **Loading:** asked for right after the reset that follows turning the IME
+  on. Keys are held in `KeyProcessor` and the popup isn't drawn until the
+  answer. The text goes in as a `Reedit` with `whole_field`, and can't be
+  undone away (`undolevels`), because an empty buffer empties the field.
+- **Writing:** the commit key emits `WriteField` and holds keys; the buffer
+  stays. IME off waits for queued keys first (`FieldHelper::closing`), then
+  writes, and `end_ime` follows the last answer. A second IME off doesn't
+  wait for Neovim.
+- **The helper decides** what to replace and whether that's safe, and waits
+  for each change to show up in the field before the next answer.
+- **Failures:** each answer has 1.5 s. After that the helper is stopped, and
+  the next request starts another. After a failed write the text stays in
+  the popup, and IME off with the same text closes without trying again.
+- **Focus:** leaving the field cancels the request (answers with an old id
+  are ignored) and drops the text like any other.
 
 ### Re-edit: the line with the text cursor
 

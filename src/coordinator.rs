@@ -1,14 +1,21 @@
 use std::os::fd::OwnedFd;
+use std::time::Duration;
 
 use calloop::PostAction;
 use calloop::generic::Generic;
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{Interest, Mode as Trigger};
 
 use crate::State;
+use crate::field::{self, Reply, Task};
 use crate::model::Effect;
 use crate::neovim::{FromNeovim, Neovim, ReadStatus};
 use crate::reedit::Reedit;
+use crate::state::SentKey;
 use crate::ui::{Header, MAX_GRID_ROWS, PopupContent, Theme, popupmenu_float};
+
+/// evdev code of the BackSpace key, the same in every layout
+const KEY_BACKSPACE: u32 = 14;
 
 impl State {
     /// Common cleanup shared by toggle-off and deactivate:
@@ -51,6 +58,36 @@ impl State {
                 self.keyboard.pending_keymap = true;
             }
         } else if !enable && was_enabled {
+            if self.field.requests.close_after_write() {
+                return false;
+            }
+            // The last keys belong to the text too. Turning the IME off once
+            // more doesn't wait, in case Neovim hangs.
+            if self.field.is_configured()
+                && self.wayland.active
+                && self.nvim.as_ref().is_some_and(Neovim::is_busy)
+                && !std::mem::replace(&mut self.field.closing, true)
+            {
+                return false;
+            }
+            self.field.closing = false;
+            let stash = !self.wayland.active;
+            if self.wayland.active
+                && let Some(field) = self.nvim.as_ref().and_then(Neovim::reedit_text)
+                && field.whole_field
+            {
+                let text = self.model.view.buffer.text();
+                let changed = text != field.text;
+                if changed && !self.field.requests.has_failed(&text) {
+                    // `end_ime` follows when the helper is done
+                    self.write_field(text, true);
+                } else {
+                    // Turned off again after a failure: the field stays as
+                    // it is, and the text goes to the stash register
+                    self.end_ime(changed);
+                }
+                return false;
+            }
             // Disable IME - commit the buffer BEFORE releasing keyboard
             // (must match Commit handler order: commit first, then release)
             log::debug!("[IME] Releasing keyboard");
@@ -69,14 +106,201 @@ impl State {
                     None => {}
                 }
             }
-            self.reset_ime_state();
-            // Clear Neovim buffer (must clear here, not rely on Deactivate —
-            // rapid re-enable can happen before Deactivate fires); with no
-            // field to commit to, the text goes to the stash register
-            self.clear_nvim_buffer(!self.wayland.active);
-            self.model.ime.disable();
+            self.end_ime(stash);
         }
         self.model.ime.is_enabled()
+    }
+
+    /// The last part of turning the IME off, once the text is committed
+    fn end_ime(&mut self, stash: bool) {
+        self.reset_ime_state();
+        // Clear Neovim buffer (must clear here, not rely on Deactivate —
+        // rapid re-enable can happen before Deactivate fires); with no
+        // field to commit to, the text goes to the stash register
+        self.clear_nvim_buffer(stash);
+        self.field.requests.cancel();
+        self.model.ime.disable();
+    }
+
+    /// Turn the IME off if that was waiting for keys and they're done
+    pub(crate) fn close_when_idle(&mut self) {
+        if self.field.closing && !self.nvim.as_ref().is_some_and(Neovim::is_busy) {
+            self.field.closing = false;
+            self.set_ime_enabled(false);
+        }
+    }
+
+    /// Ask the field helper, if there is one, for the text of the field.
+    /// Keys and the popup wait for it.
+    pub(crate) fn load_field(&mut self) {
+        if !self.field.is_configured() || self.nvim.is_none() {
+            return;
+        }
+        if let Some(nvim) = self.nvim.as_mut() {
+            nvim.hold();
+        }
+        self.request_field(Task::Load);
+    }
+
+    /// Have the field helper write `text` to the field, then turn the IME
+    /// off if `close`. Keys wait for it.
+    fn write_field(&mut self, text: String, close: bool) {
+        if let Some(nvim) = self.nvim.as_mut() {
+            nvim.hold();
+        }
+        self.request_field(Task::Write { text, close });
+    }
+
+    /// Forget the field that had the focus. If its text was being written to
+    /// turn the IME off, turn it off now.
+    pub(crate) fn leave_field(&mut self) {
+        let closing = std::mem::take(&mut self.field.closing);
+        let task = self.field.requests.cancel();
+        if closing || matches!(task, Some(Task::Write { close: true, .. })) {
+            self.model.ime.disable();
+        }
+    }
+
+    fn request_field(&mut self, task: Task) {
+        if !self.field.is_running()
+            && let Err(e) = self.start_field_helper()
+        {
+            log::error!("[FIELD] Failed to start the helper: {e}");
+        }
+        if let Err(e) = self.field.request(task) {
+            log::error!("[FIELD] Request failed: {e}");
+            self.field.stop();
+            self.fail_field("its helper doesn't run");
+            return;
+        }
+        if self.field.wants_write() {
+            self.flush_field_request();
+        }
+        self.watch_field_timeout();
+    }
+
+    /// Write the rest of a request that is larger than the pipe
+    fn flush_field_request(&mut self) {
+        const INTERVAL: Duration = Duration::from_millis(5);
+        let timer = Timer::from_duration(INTERVAL);
+        let inserted = self.loop_handle.insert_source(timer, |_, _, state| {
+            state.field.flush();
+            if state.field.wants_write() {
+                TimeoutAction::ToDuration(INTERVAL)
+            } else {
+                TimeoutAction::Drop
+            }
+        });
+        if let Err(e) = inserted {
+            log::error!("[FIELD] Failed to insert the timer: {e}");
+        }
+    }
+
+    fn start_field_helper(&mut self) -> anyhow::Result<()> {
+        self.field.spawn()?;
+        let Some(fd) = self.field.read_fd() else {
+            return Ok(());
+        };
+        let source = Generic::new(fd.try_clone_to_owned()?, Interest::READ, Trigger::Level);
+        let generation = self.field.generation();
+        self.loop_handle.insert_source(source, move |_, _, state| {
+            if !state.field.is_current(generation) {
+                return Ok(PostAction::Remove);
+            }
+            let (answers, status) = state.field.read();
+            for (task, reply) in answers {
+                state.handle_field_reply(task, reply);
+            }
+            if status == ReadStatus::Eof {
+                log::warn!("[FIELD] The helper exited");
+                state.field.stop();
+                state.fail_field("its helper stopped");
+                return Ok(PostAction::Remove);
+            }
+            Ok(PostAction::Continue)
+        })?;
+        Ok(())
+    }
+
+    /// Give up when the next answer takes too long
+    fn watch_field_timeout(&mut self) {
+        let step = self.field.requests.step();
+        let timer = Timer::from_duration(field::TIMEOUT);
+        let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
+            if state.field.requests.step() == step {
+                // It may be stuck: the next request starts another
+                state.field.stop();
+                state.fail_field("the app doesn't answer");
+            }
+            TimeoutAction::Drop
+        });
+        if let Err(e) = inserted {
+            log::error!("[FIELD] Failed to insert the timer: {e}");
+        }
+    }
+
+    fn fail_field(&mut self, why: &str) {
+        if let Some((task, reply)) = self.field.fail(why) {
+            self.handle_field_reply(task, reply);
+        }
+    }
+
+    fn handle_field_reply(&mut self, task: Task, reply: Reply) {
+        match (task, reply) {
+            (Task::Load, Reply::Loaded { text, cursor }) => {
+                self.release_keys(Some(Reedit::whole_field(text, cursor)));
+            }
+            (Task::Load, reply) => {
+                if let Reply::Failed(why) = reply {
+                    log::info!("[FIELD] Not loaded: {why}");
+                    self.show_message(format!("Text not loaded: {why}"));
+                }
+                self.release_keys(None);
+            }
+            (Task::Write { .. }, Reply::Insert(text)) => {
+                self.wayland.commit_string(&text);
+                self.watch_field_timeout();
+            }
+            (Task::Write { .. }, Reply::Delete) => {
+                self.wayland.send_virtual_key(SentKey {
+                    keycode: KEY_BACKSPACE,
+                    mods: Default::default(),
+                });
+                self.watch_field_timeout();
+            }
+            (Task::Write { close: true, .. }, Reply::Done) => self.end_ime(false),
+            (Task::Write { text, .. }, Reply::Done) => {
+                if let Some(nvim) = self.nvim.as_mut() {
+                    nvim.written(text);
+                }
+                self.release_keys(None);
+            }
+            // The text stays in the popup. Turning the IME off again leaves
+            // the field as it is and puts the text in the stash register.
+            (Task::Write { .. }, Reply::Failed(why)) => {
+                log::info!("[FIELD] Not written: {why}");
+                self.show_message(format!("Not written: {why}"));
+                self.release_keys(None);
+            }
+            (Task::Write { .. }, Reply::Loaded { .. }) => {}
+        }
+    }
+
+    fn release_keys(&mut self, reedit: Option<Reedit>) {
+        let mode = self.model.view.mode;
+        let Some(nvim) = self.nvim.as_mut() else {
+            return;
+        };
+        let events = nvim.release(reedit, mode);
+        for event in events {
+            self.handle_nvim_message(event);
+        }
+        self.update_popup();
+    }
+
+    fn show_message(&mut self, text: String) {
+        self.model.view.set_transient_message(text);
+        self.update_popup();
     }
 
     pub(crate) fn handle_nvim_message(&mut self, msg: FromNeovim) {
@@ -105,9 +329,12 @@ impl State {
                     after,
                     text,
                 } => self.wayland.replace_text(before, after, &text),
+                Effect::WriteField(text) => self.write_field(text, false),
                 Effect::PassthroughKey(key) => self.wayland.send_virtual_key(key),
                 Effect::NvimExited => {
                     self.release_ime_resources();
+                    self.field.requests.cancel();
+                    self.field.closing = false;
                     self.nvim = None;
                 }
             }
@@ -329,6 +556,10 @@ impl State {
         // pass through jacin, so there is nothing to show
         if !self.model.ime.is_enabled() || self.wayland.keyboard_grab.is_none() {
             self.hide_popup();
+            return;
+        }
+        // Not empty first and then with the field's text
+        if self.field.requests.task() == Some(&Task::Load) {
             return;
         }
         let t = std::time::Instant::now();

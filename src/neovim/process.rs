@@ -1,4 +1,4 @@
-//! Neovim child process with non-blocking stdin/stdout pipes
+//! Neovim child process (and the field helper) with non-blocking stdin/stdout pipes
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
@@ -37,7 +37,7 @@ impl NvimProcess {
         Self::spawn_command(cmd)
     }
 
-    fn spawn_command(mut cmd: Command) -> io::Result<Self> {
+    pub fn spawn_command(mut cmd: Command) -> io::Result<Self> {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -82,6 +82,7 @@ If no text field is focused when the IME is enabled, it becomes active the next 
 - **New lines:** `<CR>` inserts a newline into the Neovim buffer. When committed, the buffer is inserted with its newline characters preserved. In terminals, a committed newline behaves like pressing Enter.
 - **Empty buffer:** When the buffer is empty, `<CR>`, `<BS>`, and the commit key are forwarded directly to the application. This lets you submit forms or delete text without disabling the IME.
 - **Re-editing text in the field:** With `keybinds.reedit` set and the buffer empty, the reedit key takes the line with the text cursor from the text field into Neovim. Committing (or turning the IME off) replaces that line with the edited text. Committing it unchanged or emptied leaves the line as it was. The application must report the text around the cursor: Firefox and Chrome do, terminals do not. A line with a selection is not taken.
+- **Loading the whole field:** With a field helper (see below), turning the IME on takes the whole text of the field into Neovim, with the cursor where it was. Turning the IME off writes the changed parts back; emptying the buffer empties the field. The commit key writes them too and goes on editing. If the text can't be written, the field stays as it was and the popup says why; turning the IME off once more closes it, and the text goes to the stash register if one is configured. `:q!` closes without writing. If the text can't be loaded, the buffer starts out empty as usual.
 - **Leaving a text field:** Moving focus to another field, window, or workspace clears the buffer without committing it. If `stash_register = "j"` is configured, the discarded text is saved to register `j`. You can restore it with `<C-r>j` in insert mode or `"jp` in normal mode.
 - **Paste:** Use Neovim's `<C-r>+` in insert mode. This requires a Neovim clipboard provider such as `wl-clipboard`.
 - **Password fields:** If the focused field identifies itself as a password or PIN field, keystrokes are sent directly to the application and never reach Neovim. The IME becomes active again after focus leaves the field. Some password prompts do not expose this information. A `sudo` prompt inside a terminal, for example, cannot be detected reliably. Turn the IME off before entering sensitive text in such cases.
@@ -121,6 +122,18 @@ lines = 30                 # Neovim lines in focus mode
 All fields are optional. The values shown above for `[keybinds]`, `[behavior]`, and `[appearance]` are the defaults, except for `reedit` and `stash_register`, which are disabled by default.
 
 The `[focus]` values are examples rather than defaults. Focus mode is available only when both `columns` and `lines` are configured, because an appropriate size depends on your monitor and font.
+
+### Field helper
+
+Set the environment variable `JACIN_FIELD_HELPER` to a command (split at spaces) that reads the focused field and selects parts of it, for example through the accessibility API. jacin starts it when needed and exchanges one JSON object per line with it. It is not included. Every answer carries the `id` of its request.
+
+| Request | Answers |
+|---|---|
+| `{"id": 1, "do": "load"}` | `{"id": 1, "loaded": "text", "cursor": 0}` (a byte offset) |
+| `{"id": 2, "do": "write", "text": "new text"}` | For each change, once the text to replace is selected: `{"id": 2, "insert": "text"}` or `{"id": 2, "delete": true}`. At the end: `{"id": 2, "done": true}` |
+| Any | `{"id": 1, "failed": "why"}` |
+
+jacin waits at most 1.5 seconds for each answer. The helper sees the text of the fields you edit.
 
 ### Neovim configuration for jacin
 

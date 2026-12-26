@@ -239,6 +239,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                         // Clear Neovim buffer to reset state for next
                         // activation; the text goes to the stash register
                         state.clear_nvim_buffer(true);
+                        state.leave_field();
                     }
                 }
 
@@ -292,6 +293,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                             // Not kept: it may be a password typed before
                             // the field said so (registers go to shada)
                             state.clear_nvim_buffer(false);
+                            state.leave_field();
                         }
                     } else if (pending_activate || was_sensitive)
                         && state.wayland.keyboard_grab.is_none()
@@ -354,6 +356,7 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
                                     state.keyboard.mark_ready();
                                     // The mode shown follows from Neovim's reply
                                     state.reset_nvim(state.config.behavior.startinsert);
+                                    state.load_field();
                                 }
                                 state.update_popup();
                             }

@@ -23,6 +23,8 @@ pub enum Effect {
         after: usize,
         text: String,
     },
+    /// Write the whole text of the field
+    WriteField(String),
     /// Forward a key to the application
     PassthroughKey(SentKey),
     /// Neovim exited: release grab, drop backend
@@ -84,6 +86,10 @@ impl Model {
                     },
                     Effect::Render,
                 ]
+            }
+            FromNeovim::WriteField(text) => {
+                self.view.clear_candidates();
+                vec![Effect::WriteField(text), Effect::Render]
             }
             FromNeovim::Candidates(info) => {
                 if !enabled {

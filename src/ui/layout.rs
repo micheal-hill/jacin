@@ -117,13 +117,9 @@ impl PanelRows {
         let recording = take(!content.recording.is_empty(), 1);
         let header = take(content.header.is_some(), 1);
         let message = take(content.message.is_some(), 1);
-        // Kept while the IME is on, even empty, so the popup keeps its size
-        // as candidates come and go (focus mode shows the candidates on the
-        // screen: only the command line's here)
-        let bar = take(
-            !content.candidates.is_empty() || (content.ime_enabled && !content.focus),
-            1,
-        );
+        // (Focus mode shows the candidates on the screen: only the command
+        // line's here)
+        let bar = take(!content.candidates.is_empty(), 1);
         Self {
             recording,
             header,
@@ -532,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_bar_is_kept_while_enabled() {
+    fn candidate_bar_is_only_there_with_candidates() {
         let with = |candidates, ime_enabled, focus| PopupContent {
             ime_enabled,
             focus,
@@ -540,7 +536,7 @@ mod tests {
         };
         // Empty, but kept
         let rows = PanelRows::new(&with(0, true, false));
-        assert_eq!((rows.bar, rows.total), (Some(1), 2));
+        assert_eq!((rows.bar, rows.total), (None, 1));
         // Not in focus mode unless it has candidates (the command line's)
         assert_eq!(PanelRows::new(&with(0, true, true)).bar, None);
         assert_eq!(PanelRows::new(&with(2, true, true)).bar, Some(1));

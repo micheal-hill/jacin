@@ -189,6 +189,8 @@ pub struct KeyProcessor {
     reedit: Option<Reedit>,
     /// The text of the `Item::Reedit` in progress
     loading: Option<Reedit>,
+    /// Keys wait in the queue: the field's text is being loaded or written
+    held: bool,
 }
 
 impl KeyProcessor {
@@ -201,6 +203,33 @@ impl KeyProcessor {
             reedit_key,
             reedit: None,
             loading: None,
+            held: false,
+        }
+    }
+
+    /// Hold keys until `release`. Resets still run.
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+
+    /// Start the held keys, after `reedit`, if any
+    pub fn release(&mut self, reedit: Option<Reedit>, ctx: &Ctx) -> Vec<Cmd> {
+        self.held = false;
+        if let Some(reedit) = reedit {
+            let is_key = |item: &Item| matches!(item, Item::Key { .. });
+            let at = self.queue.iter().position(is_key);
+            let at = at.unwrap_or(self.queue.len());
+            self.queue.insert(at, Item::Reedit(reedit));
+        }
+        let mut out = Vec::new();
+        self.start_next(ctx.mode, &mut out);
+        out
+    }
+
+    /// The text field holds `text` now: later changes are compared to it
+    pub fn written(&mut self, text: String) {
+        if let Some(reedit) = &mut self.reedit {
+            *reedit = Reedit::whole_field(text, 0);
         }
     }
 
@@ -249,6 +278,7 @@ impl KeyProcessor {
         }
         // The text stays in the text field as it was
         self.reedit = None;
+        self.held = false;
         self.queue
             .drain(..)
             .filter_map(|item| match item {
@@ -269,6 +299,9 @@ impl KeyProcessor {
 
     fn start_next(&mut self, mode: Mode, out: &mut Vec<Cmd>) {
         while self.current.is_none() {
+            if self.held && matches!(self.queue.front(), Some(Item::Key { .. })) {
+                break;
+            }
             match self.queue.pop_front() {
                 Some(Item::Key { seq, key }) => self.start_key(seq, key, mode, out),
                 Some(Item::Reset { insert, stash }) => {
@@ -549,6 +582,11 @@ impl KeyProcessor {
             return;
         }
         match line_key {
+            // The buffer stays as it is, to go on editing
+            LineKey::Commit if self.reedit.as_ref().is_some_and(|r| r.whole_field) => {
+                self.held = true;
+                out.push(Cmd::Emit(FromNeovim::WriteField(lines.join("\n"))));
+            }
             LineKey::Commit => {
                 let text = lines.join("\n");
                 match self.reedit.take() {
@@ -776,6 +814,83 @@ mod tests {
 
     fn lines(lines: &[&str]) -> Reply {
         Reply::Lines(lines.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn held_keys_wait_for_the_fields_text() {
+        let mut h = Harness::new(Mode::Normal);
+        h.kp.hold();
+        assert_eq!(h.key("x"), vec![]);
+        assert!(h.kp.is_busy());
+        let field = Reedit::whole_field("one\ntwo".into(), 5);
+        let cmds = h.kp.release(Some(field.clone()), &h.ctx());
+        assert_eq!(cmds, vec![get_mode()]);
+        h.mode(Mode::Normal, false);
+        assert_eq!(
+            h.reply(lines(&[""])),
+            vec![
+                Cmd::SetText {
+                    lines: vec!["one".into(), "two".into()],
+                    cursor: (1, 1),
+                },
+                get_mode()
+            ]
+        );
+        assert_eq!(h.kp.reedit(), Some(&field));
+        // Only now the key
+        let cmds = h.mode(Mode::Normal, false);
+        assert!(cmds.contains(&input("x")), "{cmds:?}");
+    }
+
+    #[test]
+    fn held_keys_go_on_without_a_text() {
+        let mut h = Harness::new(Mode::Insert);
+        h.kp.hold();
+        h.key("a");
+        let cmds = h.kp.release(None, &h.ctx());
+        assert_eq!(cmds, vec![input("a"), done(1, PendingState::None)]);
+    }
+
+    #[test]
+    fn a_reset_runs_while_keys_are_held() {
+        let mut h = Harness::new(Mode::Normal);
+        h.kp.hold();
+        let item = Item::Reset {
+            insert: false,
+            stash: false,
+        };
+        assert_eq!(h.kp.push(item, &h.ctx()), vec![get_mode()]);
+        // The text goes behind the reset
+        h.key("x");
+        assert_eq!(
+            h.kp.release(Some(Reedit::whole_field("a".into(), 0)), &h.ctx()),
+            vec![]
+        );
+        assert!(matches!(h.kp.queue[0], Item::Reedit(_)));
+        // Ending the session drops keys and stops holding later ones
+        h.kp.hold();
+        assert_eq!(h.kp.end_session(), vec![1]);
+        assert!(!h.kp.held);
+    }
+
+    #[test]
+    fn commit_key_writes_the_whole_field_and_keeps_the_buffer() {
+        let mut h = Harness::new(Mode::Normal);
+        h.kp.reedit = Some(Reedit::whole_field("one".into(), 0));
+        for buffer in ["two", ""] {
+            h.key(COMMIT);
+            h.mode(Mode::Normal, false);
+            let cmds = h.reply(lines(&[buffer]));
+            assert_eq!(cmds[0], Cmd::Emit(FromNeovim::WriteField(buffer.into())));
+            assert_eq!(cmds.len(), 2, "no reset: {cmds:?}");
+            // Keys wait until it's written
+            assert_eq!(h.key("x"), vec![]);
+            h.kp.written(buffer.into());
+            let cmds = h.kp.release(None, &h.ctx());
+            assert!(cmds.contains(&input("x")), "{cmds:?}");
+            assert_eq!(h.kp.reedit().unwrap().text, buffer);
+            h.mode(Mode::Normal, false);
+        }
     }
 
     #[test]
@@ -1462,6 +1577,7 @@ mod tests {
             text: text.into(),
             before,
             after: text.len() - before,
+            whole_field: false,
         }
     }
 

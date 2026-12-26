@@ -19,6 +19,7 @@ mod config;
 mod control;
 mod coordinator;
 mod dispatch;
+mod field;
 mod input;
 mod keysym;
 mod model;
@@ -27,6 +28,7 @@ mod reedit;
 mod state;
 mod ui;
 
+use field::FieldHelper;
 use model::Model;
 use neovim::Neovim;
 use state::{Animations, KeyRepeatState, KeyboardState, WaylandState};
@@ -188,6 +190,7 @@ fn main() -> anyhow::Result<()> {
         pending_exit: false,
         config: config.clone(),
         nvim: None,
+        field: FieldHelper::new(std::env::var_os("JACIN_FIELD_HELPER")),
         nvim_write_token: None,
         popup,
         repeat_timer_token: None,
@@ -333,6 +336,8 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
+        state.close_when_idle();
+
         // Render the popup once per iteration for all changes above
         // (key handling, Neovim messages, timers)
         state.flush_popup();
@@ -376,6 +381,8 @@ pub struct State {
     // Config (needed for Neovim respawn after :q)
     pub(crate) config: config::Config,
     pub(crate) nvim: Option<Neovim>,
+    /// Loads and writes the whole text of the field, if configured
+    pub(crate) field: FieldHelper,
     // Source flushing requests to Neovim's stdin (only while the pipe is full)
     pub(crate) nvim_write_token: Option<RegistrationToken>,
     // Unified popup window (Neovim window grid, mode, candidates)

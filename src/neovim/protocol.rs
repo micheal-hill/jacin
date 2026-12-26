@@ -165,6 +165,9 @@ pub enum FromNeovim {
     RequestReedit,
     /// The text being re-edited should be replaced by `text`
     CommitReedit { text: String, reedit: Reedit },
+    /// The commit key was pressed with a field's whole text in the buffer
+    /// (`Reedit::whole_field`), now `text`. Keys are held until it's written.
+    WriteField(String),
     /// Completion candidates from Neovim's popup menu
     Candidates(CandidateInfo),
     /// Macro register being recorded ("" when not recording)
