@@ -153,6 +153,56 @@ pub enum GridEvent {
     },
 }
 
+/// Neovim's state after a key, while it edits in the text field itself
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Edited {
+    pub text: String,
+    /// Byte offset of the cursor
+    pub cursor: usize,
+    /// Byte offsets of the visual selection, the end not included
+    pub select: Option<(usize, usize)>,
+    pub mode: Mode,
+    /// The mode as Neovim shows it, such as "V-LINE"
+    pub label: String,
+    /// 1-based line and character of the cursor
+    pub line: usize,
+    pub column: usize,
+    /// Macro register being recorded
+    pub recording: String,
+    /// Another window has the cursor, such as `:help`
+    pub elsewhere: bool,
+    /// Position in the undo history (`undotree().seq_cur`)
+    pub undo: u64,
+    /// The answer to `Neovim::enter`, not to a key
+    pub entered: bool,
+}
+
+/// The text field to edit in place (see `Neovim::enter`)
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Enter {
+    pub text: String,
+    /// Byte offset of the text cursor
+    pub cursor: usize,
+    /// Neovim was left in insert mode, and this was typed in the application
+    /// since. Goes through insert mode, so `.` repeats it.
+    pub typed: Option<String>,
+    /// Another field than last time: forget the undo history
+    pub fresh: bool,
+    /// Leave insert mode, which moves the cursor back by a character
+    pub from_insert: bool,
+    /// Go back to this position in the undo history first
+    pub undo: Option<u64>,
+}
+
+/// How to move by rows on screen (the answer to `FromNeovim::MoveRows`)
+#[derive(Debug, Clone, PartialEq)]
+pub enum Move {
+    /// To a line and byte column (0-based)
+    To(usize, usize),
+    /// The application doesn't know: let Neovim move by lines
+    Lines(i32),
+}
+
 /// Messages sent from Neovim to IME
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FromNeovim {
@@ -196,6 +246,13 @@ pub enum FromNeovim {
     /// Key `seq` should be passed through to the application via virtual
     /// keyboard
     PassthroughKey { seq: u64 },
+    /// In-place editing: the state after a key. In insert mode, keys are held
+    /// until `release` or `end_session`.
+    Edited(Box<Edited>),
+    /// In-place editing: move the cursor by rows on screen, which only the
+    /// application knows. `again`: right after another such key. Keys are
+    /// held until `release`.
+    MoveRows { by: i32, again: bool },
     /// Neovim process exited (e.g., :q)
     NvimExited,
     /// Grid updates of one redraw batch, sent at `flush`

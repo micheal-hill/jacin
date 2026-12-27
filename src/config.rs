@@ -9,6 +9,7 @@ pub struct Config {
     pub font: FontConfig,
     pub appearance: Appearance,
     pub focus: Focus,
+    pub inplace: InPlace,
     #[serde(skip)]
     pub clean: bool,
 }
@@ -55,6 +56,15 @@ impl Focus {
     pub fn size(&self) -> Option<(usize, usize)> {
         self.columns.zip(self.lines)
     }
+}
+
+/// Vim editing in the text field itself, started by Sway's binding
+/// `nop jacin normal`. Needs the field helper (`JACIN_FIELD_HELPER`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct InPlace {
+    /// Default: false.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -204,6 +214,13 @@ mod tests {
         assert_eq!(config.appearance.opacity, 1.0);
         assert!(config.focus.size().is_none());
         assert!(config.behavior.stash_register.is_none());
+        assert!(!config.inplace.enabled);
+    }
+
+    #[test]
+    fn inplace() {
+        let config: Config = toml::from_str("[inplace]\nenabled = true").unwrap();
+        assert!(config.inplace.enabled);
     }
 
     #[test]

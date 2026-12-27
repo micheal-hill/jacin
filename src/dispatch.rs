@@ -4,8 +4,8 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
     globals::GlobalListContents,
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_region, wl_registry, wl_shm, wl_shm_pool,
-        wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_region, wl_registry, wl_shm,
+        wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols_misc::zwp_input_method_v2::client::{
@@ -15,21 +15,104 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::State;
+use crate::normal_mode::bind_output;
 use crate::state::is_sensitive;
 
 // Dispatch for registry (required by registry_queue_init)
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
-        _state: &mut Self,
-        _registry: &wl_registry::WlRegistry,
-        _event: wl_registry::Event,
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
         _data: &GlobalListContents,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        // Other globals are handled by GlobalListContents
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && state.config.inplace.enabled
+            && interface == "wl_output"
+        {
+            bind_output(registry, name, version, qh);
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for State {
+    fn event(
+        state: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        // Globals are handled by GlobalListContents
+        if let wl_output::Event::Name { name } = event {
+            // An output that is plugged in again has the same name
+            state.normal.outputs.retain(|(_, known)| *known != name);
+            state.normal.outputs.push((output.clone(), name));
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_shell_v1::ZwlrLayerShellV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _shell: &zwlr_layer_shell_v1::ZwlrLayerShellV1,
+        _event: zwlr_layer_shell_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        layer: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(drawing) = state.normal.drawing.as_mut() else {
+            return;
+        };
+        for overlay in drawing.overlays() {
+            match event {
+                zwlr_layer_surface_v1::Event::Configure {
+                    serial,
+                    width,
+                    height,
+                } => overlay.configure(layer, serial, (width, height), qh),
+                zwlr_layer_surface_v1::Event::Closed => overlay.closed(layer),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Buffers of overlays, used once
+impl Dispatch<wl_buffer::WlBuffer, ()> for State {
+    fn event(
+        _state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            buffer.destroy();
+        }
     }
 }
 
@@ -243,6 +326,10 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                     }
                 }
 
+                if pending_deactivate || pending_activate {
+                    state.normal_mode_focus_changed();
+                }
+
                 // Then process activate
                 if pending_activate {
                     state.wayland.active = true;
@@ -279,6 +366,13 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                             state.wayland.sensitive
                         );
                     }
+                }
+
+                if pending_activate {
+                    state.resume_normal_mode();
+                }
+                if state.wayland.sensitive {
+                    state.leave_normal_mode();
                 }
 
                 if state.wayland.active && state.model.ime.is_enabled() {

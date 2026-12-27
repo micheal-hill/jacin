@@ -11,11 +11,15 @@
 use std::collections::VecDeque;
 
 use super::mode::Mode;
-use super::protocol::{FromNeovim, PendingState};
+use super::protocol::{Edited, Enter, FromNeovim, Move, PendingState};
 use crate::reedit::Reedit;
 
 /// Keys input by a reset to leave the current mode, before giving up
 const RESET_TRIES: u8 = 4;
+
+/// Not a key Neovim knows: cancels what is pending and never goes to the
+/// application, unlike `<Esc>` (in-place editing only)
+pub const CANCEL_KEY: &str = "<Cancel>";
 
 /// A queued unit of work
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +35,11 @@ pub enum Item {
     /// Put the text to re-edit in the main buffer, with the cursor where
     /// the text cursor is, if the buffer is still empty (not acknowledged)
     Reedit(Reedit),
+    /// Edit a field in place from now on, until the next `Reset`: normal mode
+    /// with the field's text in the main buffer (not acknowledged)
+    Enter(Enter),
+    /// Move the cursor in the field edited in place (not acknowledged)
+    Move(Move),
 }
 
 /// State owned by the model that key processing reads
@@ -58,6 +67,13 @@ pub enum Cmd {
         lines: Vec<String>,
         cursor: (usize, usize),
     },
+    /// `nvim_feedkeys` as if typed, without mappings
+    Feed(String),
+    /// Give the main buffer a field's text, changing only the lines that
+    /// differ, and put the cursor there
+    SetField(Enter),
+    /// `nvim_win_set_cursor` to a 0-based line and byte column
+    MoveTo(usize, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +84,8 @@ pub enum Req {
     BufLines(Buffer),
     /// `reg_recording()`
     RegRecording,
+    /// Text, cursor, selection and mode (in-place editing)
+    State,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +120,7 @@ pub enum Reply {
     Mode { mode: Mode, blocking: bool },
     Lines(Vec<String>),
     Recording(String),
+    State(Box<Edited>),
     Err(String),
 }
 
@@ -154,6 +173,19 @@ enum Wait {
     ReeditMode,
     /// Main buffer lines, checked to be empty before putting the text
     ReeditLines,
+    /// State after a key (in-place editing)
+    State,
+    /// Mode before a field's text is put in the buffer. `tries` keys have
+    /// been input to leave the mode so far.
+    EnterMode {
+        tries: u8,
+    },
+    /// State after what was typed in the application, still in insert mode
+    EnterTyped,
+    /// State with the field's text
+    EnterDone,
+    /// State after an `Item::Move`
+    Moved,
 }
 
 impl Wait {
@@ -191,6 +223,29 @@ pub struct KeyProcessor {
     loading: Option<Reedit>,
     /// Keys wait in the queue: the field's text is being loaded or written
     held: bool,
+    /// Editing in the field itself: the state is reported after each key
+    in_place: bool,
+    /// The `Item::Enter` in progress
+    entering: Option<Enter>,
+    /// A count or register was typed, the command comes next (in place)
+    prefix: bool,
+    /// The last key moved by rows on screen (in place)
+    row_key: bool,
+    /// A macro is being recorded (in place)
+    recording: bool,
+    /// Whole lines are selected (in place)
+    linewise: bool,
+    /// The key being finished was typed in an input session that has ended
+    ended: bool,
+}
+
+/// How many rows on screen a key moves
+fn rows(key: &str) -> Option<i32> {
+    match key {
+        "j" | "<Down>" => Some(1),
+        "k" | "<Up>" => Some(-1),
+        _ => None,
+    }
 }
 
 impl KeyProcessor {
@@ -204,6 +259,13 @@ impl KeyProcessor {
             reedit: None,
             loading: None,
             held: false,
+            in_place: false,
+            entering: None,
+            prefix: false,
+            row_key: false,
+            recording: false,
+            linewise: false,
+            ended: false,
         }
     }
 
@@ -212,14 +274,18 @@ impl KeyProcessor {
         self.held = true;
     }
 
-    /// Start the held keys, after `reedit`, if any
-    pub fn release(&mut self, reedit: Option<Reedit>, ctx: &Ctx) -> Vec<Cmd> {
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// Start the held keys, after `first`, if any
+    pub fn release(&mut self, first: Option<Item>, ctx: &Ctx) -> Vec<Cmd> {
         self.held = false;
-        if let Some(reedit) = reedit {
+        if let Some(first) = first {
             let is_key = |item: &Item| matches!(item, Item::Key { .. });
             let at = self.queue.iter().position(is_key);
             let at = at.unwrap_or(self.queue.len());
-            self.queue.insert(at, Item::Reedit(reedit));
+            self.queue.insert(at, first);
         }
         let mut out = Vec::new();
         self.start_next(ctx.mode, &mut out);
@@ -255,13 +321,15 @@ impl KeyProcessor {
             return out;
         };
         // A mode reply is newer than the model's mode
-        let mode = match reply {
-            Reply::Mode { mode, .. } => {
-                out.push(Cmd::SetMode(mode));
-                mode
-            }
-            _ => ctx.mode,
+        let mode = match &reply {
+            Reply::Mode { mode, .. } => Some(*mode),
+            Reply::State(state) => Some(state.mode),
+            _ => None,
         };
+        if let Some(mode) = mode {
+            out.push(Cmd::SetMode(mode));
+        }
+        let mode = mode.unwrap_or(ctx.mode);
         self.resume(current, reply, mode, &mut out);
         self.start_next(mode, &mut out);
         out
@@ -283,9 +351,22 @@ impl KeyProcessor {
             .drain(..)
             .filter_map(|item| match item {
                 Item::Key { seq, .. } => Some(seq),
-                Item::Reset { .. } | Item::Reedit(_) => None,
+                Item::Reset { .. } | Item::Reedit(_) | Item::Enter(_) | Item::Move(_) => None,
             })
             .collect()
+    }
+
+    /// Take the queued keys, with their seqs. Someone else handles them.
+    pub fn take_keys(&mut self) -> Vec<(u64, String)> {
+        let mut keys = Vec::new();
+        self.queue.retain(|item| match item {
+            Item::Key { seq, key } => {
+                keys.push((*seq, key.clone()));
+                false
+            }
+            _ => true,
+        });
+        keys
     }
 
     /// An item is in progress or queued
@@ -307,6 +388,7 @@ impl KeyProcessor {
                 Some(Item::Reset { insert, stash }) => {
                     log::debug!("[KEYS] Reset (insert: {insert}, stash: {stash})");
                     self.reedit = None;
+                    self.in_place = false;
                     let wait = Wait::ResetLeave {
                         insert,
                         stash,
@@ -319,6 +401,21 @@ impl KeyProcessor {
                     self.loading = Some(reedit);
                     self.request(None, Wait::ReeditMode, Req::GetMode, out);
                 }
+                Some(Item::Enter(enter)) => {
+                    self.reedit = None;
+                    self.in_place = true;
+                    self.prefix = false;
+                    self.row_key = false;
+                    self.entering = Some(enter);
+                    self.request(None, Wait::EnterMode { tries: 0 }, Req::GetMode, out);
+                }
+                Some(Item::Move(to)) => {
+                    out.push(match to {
+                        Move::To(row, col) => Cmd::MoveTo(row, col),
+                        Move::Lines(by) => Cmd::Input(if by > 0 { "j" } else { "k" }.into()),
+                    });
+                    self.request(None, Wait::Moved, Req::State, out);
+                }
                 None => break,
             }
         }
@@ -329,6 +426,11 @@ impl KeyProcessor {
             "[KEYS] #{seq} {key:?} (mode {mode:?}, pending {:?})",
             self.pending
         );
+        self.ended = false;
+        if self.in_place {
+            self.start_key_in_place(seq, key, mode, out);
+            return;
+        }
         // Any command line (:, /, input() from a plugin, ...) edits the keys.
         // The mode is queried after each key: <CR> or <Esc> may have left it
         // before mode_change arrives.
@@ -362,6 +464,60 @@ impl KeyProcessor {
                 self.request(Some((seq, key)), wait, Req::GetMode, out);
                 return;
             }
+        }
+        self.input_key(seq, key, mode, out);
+    }
+
+    /// Editing in the field itself: Neovim gets all keys, except those that
+    /// mean something to the application, or that only it can handle
+    fn start_key_in_place(&mut self, seq: u64, key: String, mode: Mode, out: &mut Vec<Cmd>) {
+        let after_row_key = std::mem::take(&mut self.row_key);
+        let prefix = std::mem::take(&mut self.prefix);
+        let cancel = key == CANCEL_KEY;
+        let key = if cancel { "<Esc>".to_string() } else { key };
+        if mode == Mode::CmdLine {
+            out.push(Cmd::Input(key.clone()));
+            self.request(Some((seq, key)), Wait::AfterKey, Req::GetMode, out);
+            return;
+        }
+        if self.pending == PendingState::Getchar {
+            self.answer_getchar(seq, key, out);
+            return;
+        }
+        if !self.pending.is_pending() && !prefix {
+            let name = crate::keysym::key_name(&key);
+            if mode == Mode::Normal && !cancel && (name == Some("CR") || key == "<Esc>") {
+                self.held = true;
+                out.push(Cmd::Emit(FromNeovim::PassthroughKey { seq }));
+                self.acknowledge(seq, mode, out);
+                return;
+            }
+            // Not in a macro, which Neovim plays without us
+            let charwise = mode == Mode::Normal || mode == Mode::Visual && !self.linewise;
+            if let Some(by) = rows(&key)
+                && charwise
+                && !self.recording
+            {
+                self.held = true;
+                self.row_key = true;
+                out.push(Cmd::Emit(FromNeovim::MoveRows {
+                    by,
+                    again: after_row_key,
+                }));
+                self.acknowledge(seq, mode, out);
+                return;
+            }
+        }
+        if !self.pending.is_pending() && matches!(mode, Mode::Normal | Mode::Visual) {
+            if key == "\"" {
+                let wait = Wait::RegisterCheck(RegisterKey::Normal);
+                self.request(Some((seq, key)), wait, Req::GetMode, out);
+                return;
+            }
+            self.prefix = matches!(key.as_bytes(), [b'1'..=b'9']) || prefix && key == "0";
+        }
+        if self.pending == PendingState::NormalRegister {
+            self.prefix = true;
         }
         self.input_key(seq, key, mode, out);
     }
@@ -432,8 +588,19 @@ impl KeyProcessor {
 
     fn resume(&mut self, current: Current, reply: Reply, mode: Mode, out: &mut Vec<Cmd>) {
         let Current { key, wait, ended } = current;
+        self.ended = ended;
         let Some((seq, key)) = key else {
-            if matches!(wait, Wait::ReeditMode | Wait::ReeditLines) {
+            if matches!(
+                wait,
+                Wait::EnterMode { .. } | Wait::EnterTyped | Wait::EnterDone
+            ) {
+                self.resume_enter(wait, reply, out);
+            } else if wait == Wait::Moved {
+                match reply {
+                    Reply::State(state) if !ended => self.report(*state, out),
+                    reply => log::debug!("[KEYS] Move: nothing to report ({reply:?})"),
+                }
+            } else if matches!(wait, Wait::ReeditMode | Wait::ReeditLines) {
                 self.resume_reedit(wait, reply, ended, out);
             } else {
                 self.resume_reset(wait, reply, out);
@@ -462,9 +629,16 @@ impl KeyProcessor {
                 self.finish(seq, mode, out);
                 return;
             }
+            Reply::State(state) => {
+                if !ended {
+                    self.report(*state, out);
+                }
+                self.acknowledge(seq, mode, out);
+                return;
+            }
             Reply::Err(e) => {
                 log::warn!("[KEYS] #{seq} {key:?}: request failed in {wait:?}: {e}");
-                self.finish(seq, mode, out);
+                self.acknowledge(seq, mode, out);
                 return;
             }
         };
@@ -552,7 +726,12 @@ impl KeyProcessor {
             | Wait::ResetLeave { .. }
             | Wait::ResetDone
             | Wait::ReeditMode
-            | Wait::ReeditLines => {
+            | Wait::ReeditLines
+            | Wait::State
+            | Wait::EnterMode { .. }
+            | Wait::EnterTyped
+            | Wait::EnterDone
+            | Wait::Moved => {
                 log::warn!("[KEYS] #{seq}: unexpected mode reply while in {wait:?}");
             }
         }
@@ -611,6 +790,82 @@ impl KeyProcessor {
             LineKey::Enter => out.push(Cmd::Input("<CR>".into())),
             LineKey::Reedit => {}
         }
+    }
+
+    /// Report the state (in-place editing). The application gets the keys
+    /// after one that starts insert mode, so they are held.
+    fn report(&mut self, state: Edited, out: &mut Vec<Cmd>) {
+        self.recording = !state.recording.is_empty();
+        self.linewise = state.label == "V-LINE";
+        self.held |= state.mode == Mode::Insert;
+        out.push(Cmd::Emit(FromNeovim::Edited(Box::new(state))));
+    }
+
+    /// Continue an `Item::Enter`. If Neovim waits in insert mode, it first
+    /// gets what was typed in the application. Then, or if that doesn't give
+    /// the field's text, normal mode with exactly that text.
+    fn resume_enter(&mut self, wait: Wait, reply: Reply, out: &mut Vec<Cmd>) {
+        let Some(mut enter) = self.entering.take() else {
+            log::warn!("[KEYS] Enter: no text in {wait:?}");
+            return;
+        };
+        if self.ended {
+            log::debug!("[KEYS] Enter: session ended, dropped");
+            return;
+        }
+        match (wait, reply) {
+            (Wait::EnterMode { tries }, Reply::Mode { mode, blocking }) => {
+                if tries == 0
+                    && !blocking
+                    && mode == Mode::Insert
+                    && let Some(typed) = &enter.typed
+                {
+                    if !typed.is_empty() {
+                        out.push(Cmd::Feed(typed.replace('\n', "\r")));
+                    }
+                    self.request(None, Wait::EnterTyped, Req::State, out);
+                } else if (blocking || mode != Mode::Normal || tries == 0) && tries < RESET_TRIES {
+                    let keys = if blocking { "<Esc>" } else { "<C-\\><C-n>" };
+                    out.push(Cmd::Input(keys.into()));
+                    let wait = Wait::EnterMode { tries: tries + 1 };
+                    self.request(None, wait, Req::GetMode, out);
+                } else {
+                    if blocking || mode != Mode::Normal {
+                        log::warn!("[KEYS] Enter: still in mode {mode:?} (blocking: {blocking})");
+                    }
+                    self.pending = PendingState::None;
+                    out.push(Cmd::Call(Call::CloseFloats));
+                    out.push(Cmd::Call(Call::ShowMainBuffer));
+                    out.push(Cmd::Call(Call::CloseOtherWindows));
+                    out.push(Cmd::SetField(enter.clone()));
+                    self.request(None, Wait::EnterDone, Req::State, out);
+                }
+            }
+            (Wait::EnterTyped, Reply::State(state)) => {
+                if state.text == enter.text && state.cursor == enter.cursor {
+                    self.pending = PendingState::None;
+                    out.push(Cmd::Feed("\x1b".into()));
+                    self.request(None, Wait::EnterDone, Req::State, out);
+                } else {
+                    log::debug!("[KEYS] Enter: what was typed doesn't give the field's text");
+                    enter.typed = None;
+                    self.request(None, Wait::EnterMode { tries: 0 }, Req::GetMode, out);
+                }
+            }
+            (Wait::EnterDone, Reply::State(state)) => {
+                let state = Edited {
+                    entered: true,
+                    ..*state
+                };
+                self.report(state, out);
+                return;
+            }
+            (wait, reply) => {
+                log::warn!("[KEYS] Enter: unexpected reply {reply:?} in {wait:?}");
+                return;
+            }
+        }
+        self.entering = Some(enter);
     }
 
     /// Continue an `Item::Reedit`: once Neovim is not blocked (the calls
@@ -731,6 +986,17 @@ impl KeyProcessor {
     }
 
     fn finish(&mut self, seq: u64, mode: Mode, out: &mut Vec<Cmd>) {
+        // The state can only be asked when Neovim isn't waiting for more keys
+        let complete = !self.pending.is_pending() && mode != Mode::CmdLine;
+        if self.in_place && complete && !self.ended {
+            let key = Some((seq, String::new()));
+            self.request(key, Wait::State, Req::State, out);
+            return;
+        }
+        self.acknowledge(seq, mode, out);
+    }
+
+    fn acknowledge(&mut self, seq: u64, mode: Mode, out: &mut Vec<Cmd>) {
         let pending = if mode == Mode::CmdLine {
             PendingState::CommandLine
         } else {
@@ -823,7 +1089,7 @@ mod tests {
         assert_eq!(h.key("x"), vec![]);
         assert!(h.kp.is_busy());
         let field = Reedit::whole_field("one\ntwo".into(), 5);
-        let cmds = h.kp.release(Some(field.clone()), &h.ctx());
+        let cmds = h.kp.release(Some(Item::Reedit(field.clone())), &h.ctx());
         assert_eq!(cmds, vec![get_mode()]);
         h.mode(Mode::Normal, false);
         assert_eq!(
@@ -863,7 +1129,10 @@ mod tests {
         // The text goes behind the reset
         h.key("x");
         assert_eq!(
-            h.kp.release(Some(Reedit::whole_field("a".into(), 0)), &h.ctx()),
+            h.kp.release(
+                Some(Item::Reedit(Reedit::whole_field("a".into(), 0))),
+                &h.ctx()
+            ),
             vec![]
         );
         assert!(matches!(h.kp.queue[0], Item::Reedit(_)));
@@ -1733,5 +2002,204 @@ mod tests {
         );
         assert_eq!(h.kp.reedit(), None);
         assert!(!h.kp.is_busy());
+    }
+
+    // ── Editing in the field itself ──
+
+    fn state(text: &str, mode: Mode) -> Reply {
+        Reply::State(Box::new(Edited {
+            text: text.into(),
+            mode,
+            ..Edited::default()
+        }))
+    }
+
+    fn get_state() -> Cmd {
+        Cmd::Request(Req::State)
+    }
+
+    fn enter(text: &str, typed: Option<&str>) -> Enter {
+        Enter {
+            text: text.into(),
+            typed: typed.map(str::to_string),
+            ..Enter::default()
+        }
+    }
+
+    /// In normal mode with the field's text
+    fn in_place() -> Harness {
+        let mut h = Harness::new(Mode::Normal);
+        let cmds = h.kp.push(Item::Enter(enter("abc", None)), &h.ctx());
+        assert_eq!(cmds, vec![get_mode()]);
+        assert_eq!(
+            h.mode(Mode::Normal, false),
+            vec![Cmd::SetMode(Mode::Normal), input("<C-\\><C-n>"), get_mode()]
+        );
+        assert!(
+            h.mode(Mode::Normal, false)
+                .contains(&Cmd::SetField(enter("abc", None)))
+        );
+        let cmds = h.reply(state("abc", Mode::Normal));
+        assert!(
+            matches!(&cmds[1], Cmd::Emit(FromNeovim::Edited(state)) if state.entered),
+            "{cmds:?}"
+        );
+        h
+    }
+
+    #[test]
+    fn state_is_reported_after_a_complete_command() {
+        let mut h = in_place();
+        h.key("d");
+        let cmds = h.mode(Mode::OperatorPending, false);
+        assert!(cmds.contains(&done(1, PendingState::Motion)), "{cmds:?}");
+        h.key("w");
+        assert!(h.mode(Mode::Normal, false).contains(&get_state()));
+        let cmds = h.reply(state("", Mode::Normal));
+        assert!(matches!(&cmds[1], Cmd::Emit(FromNeovim::Edited(state)) if state.text.is_empty()));
+        assert_eq!(cmds[2], done(2, PendingState::None));
+    }
+
+    #[test]
+    fn keys_after_insert_mode_starts_are_held() {
+        let mut h = in_place();
+        h.key("i");
+        h.key("x");
+        h.mode(Mode::Insert, false);
+        let cmds = h.reply(state("abc", Mode::Insert));
+        assert_eq!(cmds.last(), Some(&done(1, PendingState::None)));
+        assert!(h.kp.is_held());
+        assert_eq!(h.kp.take_keys(), vec![(2, "x".into())]);
+        assert_eq!(h.kp.end_session(), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn the_application_gets_return_and_escape_when_nothing_is_pending() {
+        for key in ["<CR>", "<S-CR>", "<Esc>"] {
+            let mut h = in_place();
+            assert_eq!(
+                h.key(key),
+                vec![
+                    Cmd::Emit(FromNeovim::PassthroughKey { seq: 1 }),
+                    done(1, PendingState::None)
+                ]
+            );
+            // Later keys wait until the application has it
+            assert_eq!(h.key("x"), vec![]);
+            assert_eq!(h.kp.release(None, &h.ctx())[0], input("x"));
+        }
+    }
+
+    #[test]
+    fn neovim_gets_return_and_escape_when_something_is_pending() {
+        for key in ["<CR>", "<Esc>"] {
+            // A count
+            let mut h = in_place();
+            h.key("2");
+            h.mode(Mode::Normal, false);
+            h.reply(state("abc", Mode::Normal));
+            assert_eq!(h.key(key)[0], input(key));
+            // An operator, a selection and the command line
+            for mode in [Mode::OperatorPending, Mode::Visual, Mode::CmdLine] {
+                let mut h = in_place();
+                h.key("v");
+                h.mode(mode, false);
+                if mode == Mode::Visual {
+                    h.reply(state("abc", mode));
+                }
+                assert_eq!(h.key(key)[0], input(key), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_key_never_goes_to_the_application() {
+        let mut h = in_place();
+        assert_eq!(h.key(CANCEL_KEY), vec![input("<Esc>"), get_mode()]);
+    }
+
+    #[test]
+    fn rows_are_asked_from_the_application() {
+        let mut h = in_place();
+        let rows = |by, again| Cmd::Emit(FromNeovim::MoveRows { by, again });
+        assert_eq!(h.key("j")[0], rows(1, false));
+        assert_eq!(h.key("<Up>"), vec![]);
+        let cmds = h.kp.release(Some(Item::Move(Move::To(1, 2))), &h.ctx());
+        assert_eq!(cmds, vec![Cmd::MoveTo(1, 2), get_state()]);
+        // Right after the first, so it keeps the horizontal position
+        assert_eq!(h.reply(state("abc", Mode::Normal))[2], rows(-1, true));
+        let cmds = h.kp.release(Some(Item::Move(Move::Lines(-1))), &h.ctx());
+        assert_eq!(cmds, vec![input("k"), get_state()]);
+    }
+
+    #[test]
+    fn neovim_moves_by_lines_with_a_count_or_in_a_macro() {
+        let mut h = in_place();
+        h.key("3");
+        h.mode(Mode::Normal, false);
+        h.reply(state("abc", Mode::Normal));
+        assert_eq!(h.key("j")[0], input("j"));
+
+        let mut h = in_place();
+        h.kp.recording = true;
+        assert_eq!(h.key("j")[0], input("j"));
+    }
+
+    #[test]
+    fn typed_text_goes_through_insert_mode() {
+        let mut h = Harness::new(Mode::Insert);
+        let item = Item::Enter(enter("xy", Some("x\ny")));
+        h.kp.push(item, &h.ctx());
+        assert_eq!(
+            h.mode(Mode::Insert, false)[1..],
+            [Cmd::Feed("x\ry".into()), get_state()]
+        );
+        // Neovim has the field's text: end insert mode
+        assert_eq!(
+            h.reply(state("xy", Mode::Insert))[1..],
+            [Cmd::Feed("\x1b".into()), get_state()]
+        );
+        h.reply(state("xy", Mode::Normal));
+        assert!(!h.kp.is_busy());
+
+        // It doesn't: the field's text is put in the buffer
+        let mut h = Harness::new(Mode::Insert);
+        h.kp.push(Item::Enter(enter("xy", Some("x"))), &h.ctx());
+        h.mode(Mode::Insert, false);
+        assert_eq!(h.reply(state("  x", Mode::Insert))[1..], [get_mode()]);
+        h.mode(Mode::Insert, false);
+        let cmds = h.mode(Mode::Normal, false);
+        assert!(cmds.contains(&Cmd::SetField(enter("xy", None))));
+    }
+
+    #[test]
+    fn an_ended_session_reports_nothing() {
+        let mut h = in_place();
+        h.key("x");
+        h.kp.end_session();
+        let cmds = h.mode(Mode::Normal, false);
+        assert_eq!(cmds[1..], [done(1, PendingState::None)]);
+
+        h.key("x");
+        h.mode(Mode::Normal, false);
+        h.kp.end_session();
+        let cmds = h.reply(state("bc", Mode::Normal));
+        assert_eq!(cmds[1..], [done(2, PendingState::None)]);
+    }
+
+    #[test]
+    fn the_popup_ends_editing_in_place() {
+        let mut h = in_place();
+        let item = Item::Reset {
+            insert: false,
+            stash: false,
+        };
+        h.kp.push(item, &h.ctx());
+        h.mode(Mode::Normal, false);
+        h.mode(Mode::Normal, false);
+        h.mode(Mode::Normal, false);
+        h.key("j");
+        let cmds = h.mode(Mode::Normal, false);
+        assert_eq!(cmds[1..], [done(1, PendingState::None)]);
     }
 }

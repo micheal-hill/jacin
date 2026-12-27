@@ -34,6 +34,9 @@ src/
   config.rs                  # Config file loading (TOML), keybind defaults
   control.rs                 # Control socket: jacin toggle/on/off/status
   field.rs                   # FieldHelper: child process that reads and selects the whole field, Requests (pure)
+  inplace.rs                 # InPlace: states of normal mode in the field itself (pure)
+  normal_mode.rs             # Normal mode in the field: connects inplace, field, neovim, sway and the drawing
+  sway.rs                    # Sway IPC: the key for normal mode, the focused window's place
   reedit.rs                  # Reedit: the line with the text cursor from surrounding text, its replacement (pure)
   state/
     wayland.rs               # WaylandState (protocol handles, serial, virtual keyboard)
@@ -52,6 +55,7 @@ src/
     rpc.rs                   # msgpack-rpc codec (no I/O)
     keys.rs                  # KeyProcessor: key queue state machine (no I/O)
     mode.rs                  # Mode, classified from mode_change and nvim_get_mode
+    in_place.rs              # Lua to read and set text, cursor and selection for normal mode in the field
     protocol.rs              # FromNeovim typed messages (serde), PendingState
     redraw.rs                # redraw notifications → FromNeovim (pure parsing)
     redraw_grid.rs           # ext_linegrid/ext_multigrid redraw events → GridEvent (pure parsing)
@@ -59,6 +63,8 @@ src/
   ui/
     unified_window.rs        # Unified popup (mode + window grid; panel when needed: cmdline/showcmd, message, candidates)
     layout.rs                # Popup layout calculation and sizing
+    toolbar.rs               # Toolbar and block cursor for normal mode in the field (pure drawing)
+    overlay.rs               # Layer surface on top of the application, without input
     theme.rs                 # Popup colors from Normal and builtin highlight groups (hl_group_set)
     text_render.rs           # Font rendering with fontdue, SHM utilities
 examples/
@@ -71,7 +77,7 @@ tests/fixtures/              # FromNeovim message sequences replayed through Mod
 - **ImeMode state machine**: Disabled → Enabling → Enabled (explicit states, not boolean flags)
 - **Single thread**: Neovim's stdout is a calloop source; messages are handled one at a time, each one's events reduced before the next; nothing waits for Neovim
 - **Typed Neovim protocol**: Serde-based `FromNeovim` messages into `Model::reduce`
-- **No Lua / autocmds**: jacin only calls the Neovim API (`nvim_input`, `nvim_get_mode`, `nvim_buf_get_lines`, `reg_recording()`; resets with `:fclose!`, `nvim_buf_set_lines`, `:startinsert`, and `setreg()` to the configured stash register for text thrown away by a focus change; re-edit with `nvim_buf_set_lines` and `nvim_win_set_cursor`); state comes from UI events and buffer events
+- **No Lua / autocmds** (except `in_place.rs`): jacin only calls the Neovim API (`nvim_input`, `nvim_get_mode`, `nvim_buf_get_lines`, `reg_recording()`; resets with `:fclose!`, `nvim_buf_set_lines`, `:startinsert`, and `setreg()` to the configured stash register for text thrown away by a focus change; re-edit with `nvim_buf_set_lines` and `nvim_win_set_cursor`); state comes from UI events and buffer events
 - **Key queue**: `KeyProcessor` handles one key at a time; insert mode is fire-and-forget (`nvim_input`; display follows redraw/buffer events); other modes query `nvim_get_mode` after the key's `nvim_input` is answered; non-fast requests only after `nvim_get_mode` shows Neovim isn't blocked in getchar
 - **One mode**: `NvimView.mode` (`Mode` enum) from `mode_change` and `nvim_get_mode`, last arrival wins
 - **No plugin-specific handling**: decisions use only generic Vim state (mode, blocking)
@@ -80,6 +86,8 @@ tests/fixtures/              # FromNeovim message sequences replayed through Mod
 - **Multiline**: `<CR>` is a native newline; commit key joins all lines with `\n`; IME off commits the `nvim_buf_attach` mirror (`BufferMirror`); `<CR>`/`<BS>`/commit pass through only when the whole buffer is empty
 - **Re-edit**: reedit key (opt-in, empty buffer) takes the line with the text cursor from the latest `surrounding_text`; commit replaces it with `delete_surrounding_text` + `commit_string` in one commit; unchanged or emptied sends nothing
 - **Field helper**: `JACIN_FIELD_HELPER` (opt-in) loads the whole field on IME on and selects the changed parts on commit/IME off; keys are held meanwhile
+- **Normal mode in the field**: `[inplace]` (opt-in, Sway) copies Neovim's text, cursor and selection to the field after each key; the application has the keyboard while typing; the field wins when they differ
+- **Popup surface**: exists only while the popup is visible; Sway may crash if there is one when an application with an active text field is killed
 - **Config**: TOML at `~/.config/jacin/config.toml` — commit and reedit keybinds, font, startinsert, recording_blink, stash_register, popup opacity, focus mode size (required for focus mode) (unknown keys are ignored)
 - **Colors**: the popup follows the colorscheme (`default_colors_set`, `hl_group_set`); built-in One Dark-like colors only where Neovim sets none
 

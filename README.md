@@ -90,6 +90,22 @@ If no text field is focused when the IME is enabled, it becomes active the next 
 - **One window:** Only the window with the cursor is displayed, and only the main buffer is committed. Splits, tab pages, and other buffers are closed or hidden again after each commit and when the IME is disabled.
 - **Focus mode:** `jacin focus` switches to a larger popup showing the full Neovim screen, including splits, tab pages, the statusline, and the tabline. This makes it possible to do things such as opening a note beside the input buffer with `:vsplit memo.md`. Neovim's native popup menu appears next to the completed word rather than in the panel. Committing still inserts only the main buffer, and the layout is reset afterward as described above. Focus mode remains enabled across IME toggles until `jacin focus` is run again. It requires an explicit size in the `[focus]` configuration section.
 
+### Normal mode in the field itself (Sway only)
+
+With `[inplace] enabled = true` and a field helper, a key starts Vim's normal mode right in the application's text field, without the popup. Bind it in Sway, for example to Caps Lock (jacin listens for this binding, so it starts no program):
+
+```
+bindcode 66 nop jacin normal
+```
+
+- **Typing** stays in the application, and jacin gets no keys. The key starts normal mode; `i`, `ciw` and similar go back to typing. `.` repeats what was typed in the application.
+- **The toolbar** next to the field shows the mode, pending keys, `:` and `/`, messages, and the line and column. The block cursor is drawn on top of the application.
+- **`<CR>` and `<Esc>`** go to the application when no command is pending and nothing is selected. After `<CR>` you are typing again.
+- **The key in normal mode** cancels a command or selection.
+- **`j` and `k`** follow the rows on screen, except with a count, in a macro, or in linewise visual mode.
+- **If a change can't be written,** the toolbar says why and Neovim gets the field's text again.
+- **Without a usable field,** the toolbar says so for 2 seconds, and nothing else happens.
+
 ## Configuration
 
 Configuration file: `$XDG_CONFIG_HOME/jacin/config.toml` (`~/.config/jacin/config.toml` if `XDG_CONFIG_HOME` is not set)
@@ -117,6 +133,9 @@ opacity = 1.0              # Popup background opacity: 0.0 (transparent) to 1.0
 [focus]
 columns = 100              # Neovim columns in focus mode
 lines = 30                 # Neovim lines in focus mode
+
+[inplace]
+enabled = false            # Normal mode in the text field itself (needs Sway and a field helper)
 ```
 
 All fields are optional. The values shown above for `[keybinds]`, `[behavior]`, and `[appearance]` are the defaults, except for `reedit` and `stash_register`, which are disabled by default.
@@ -133,7 +152,18 @@ Set the environment variable `JACIN_FIELD_HELPER` to a command (split at spaces)
 | `{"id": 2, "do": "write", "text": "new text"}` | For each change, once the text to replace is selected: `{"id": 2, "insert": "text"}` or `{"id": 2, "delete": true}`. At the end: `{"id": 2, "done": true}` |
 | Any | `{"id": 1, "failed": "why"}` |
 
-jacin waits at most 1.5 seconds for each answer. The helper sees the text of the fields you edit.
+Normal mode in the field needs more. `field` and `at` are the boxes `[x, y, width, height]` of the field and of the character at the cursor, relative to the window, or `null` if they can't be seen.
+
+| Request | Answers |
+|---|---|
+| `{"do": "enter"}` | `{"entered": "text", "cursor": 0, "field": [...], "at": [...]}` |
+| `{"do": "sync", "text": "new text", "cursor": 0, "select": [0, 3]}` (`select` may be `null`) | `insert` and `delete` as for `write`, then `{"done": true, "field": [...], "at": [...]}` |
+| `{"do": "where", "cursor": 0}` | `{"field": [...], "at": [...]}` |
+| `{"do": "row", "cursor": 0, "by": 1, "x": null}` | `{"cursor": 5, "x": 120}`: the position in another row on screen. `x` is passed back for the next one |
+| `{"do": "leave", "back": null}` (`back`: put the cursor there first) | `{"done": true}` |
+| None, between `enter` and `leave` | `{"changed": "text", "cursor": 0}` when the application changed the field, `{"gone": true}` when it lost the focus |
+
+jacin waits at most 1.5 seconds for each answer, and 4 for `enter`. The helper sees the text of the fields you edit.
 
 ### Neovim configuration for jacin
 

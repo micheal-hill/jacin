@@ -20,17 +20,21 @@ mod control;
 mod coordinator;
 mod dispatch;
 mod field;
+mod inplace;
 mod input;
 mod keysym;
 mod model;
 mod neovim;
+mod normal_mode;
 mod reedit;
 mod state;
+mod sway;
 mod ui;
 
 use field::FieldHelper;
 use model::Model;
 use neovim::Neovim;
+use normal_mode::{Drawing, NormalMode};
 use state::{Animations, KeyRepeatState, KeyboardState, WaylandState};
 use ui::{TextRenderer, UnifiedPopup};
 
@@ -173,6 +177,19 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    let mut normal = NormalMode::default();
+    if config.inplace.enabled {
+        let family = config.font.mono_family.as_deref();
+        normal.drawing = TextRenderer::new_monospace_with_family(font_size, family)
+            .and_then(|renderer| Drawing::new(&globals, &compositor, &shm, renderer, &qh));
+        let (registry, contents) = (globals.registry(), globals.contents());
+        for global in contents.clone_list() {
+            if global.interface == "wl_output" {
+                normal_mode::bind_output(registry, global.name, global.version, &qh);
+            }
+        }
+    }
+
     let mut event_loop: EventLoop<'static, State> = EventLoop::try_new()?;
 
     let mut state = State {
@@ -197,6 +214,7 @@ fn main() -> anyhow::Result<()> {
         animation_timer_token: None,
         popup_dirty: false,
         focus: false,
+        normal,
     };
 
     state.loop_signal = Some(event_loop.get_signal());
@@ -204,6 +222,7 @@ fn main() -> anyhow::Result<()> {
     if !state.start_nvim() {
         log::warn!("Continuing without Neovim backend");
     }
+    state.set_up_normal_mode();
 
     WaylandSource::new(conn, event_queue).insert(event_loop.handle())?;
 
@@ -231,7 +250,10 @@ fn main() -> anyhow::Result<()> {
                         };
                         let enabled = state.model.ime.is_enabled();
                         let reply = match command {
-                            control::Command::Status => control::reply(enabled),
+                            // Whether jacin gets the keys
+                            control::Command::Status => {
+                                control::reply(enabled || state.normal.states.is_active())
+                            }
                             control::Command::Focus if !state.has_focus_size() => {
                                 control::FOCUS_UNSET
                             }
@@ -268,7 +290,7 @@ fn main() -> anyhow::Result<()> {
             match handle.insert_source(
                 Timer::from_duration(std::time::Duration::from_millis(5)),
                 |_, _, state| {
-                    if state.model.ime.is_fully_enabled()
+                    if (state.model.ime.is_fully_enabled() || state.normal.states.is_active())
                         && let Some(key) = state
                             .repeat
                             .should_fire(state.keyboard.repeat_rate, state.keyboard.repeat_delay)
@@ -395,4 +417,6 @@ pub struct State {
     /// Show the whole Neovim screen (splits, tabs, statusline) instead of
     /// the text window
     pub(crate) focus: bool,
+    /// Vim editing in the text field itself
+    pub(crate) normal: NormalMode,
 }

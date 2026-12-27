@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use super::protocol::PendingState;
-use super::{FromNeovim, Mode, Neovim, ReadStatus};
+use super::{CANCEL_KEY, Edited, Enter, FromNeovim, Mode, Move, Neovim, ReadStatus};
 use crate::config::Config;
 use crate::model::Model;
 use crate::reedit::Reedit;
@@ -1005,4 +1005,232 @@ fn a_fields_text_is_loaded_and_written() {
     assert_eq!(probe.nvim.reedit_text().unwrap().text, "one two\nthre");
 
     probe.shutdown();
+}
+
+/// Edits a field in place, as `normal_mode.rs` does
+struct InPlace(Probe);
+
+impl InPlace {
+    fn enter(text: &str, cursor: usize) -> (Self, Edited) {
+        let mut probe = Probe::spawn(true);
+        probe.model.in_place = true;
+        let mut in_place = Self(probe);
+        let state = in_place.enter_again(Enter {
+            text: text.into(),
+            cursor,
+            fresh: true,
+            from_insert: true,
+            ..Enter::default()
+        });
+        (in_place, state)
+    }
+
+    fn enter_again(&mut self, enter: Enter) -> Edited {
+        let events = self.0.nvim.enter(enter, self.0.model.view.mode);
+        self.0.apply(events);
+        let state = self.state();
+        assert!(state.entered);
+        state
+    }
+
+    fn state(&mut self) -> Edited {
+        let msg = self
+            .0
+            .recv_until(|m| matches!(m, FromNeovim::Edited(_)), MSG_TIMEOUT);
+        match msg {
+            Some(FromNeovim::Edited(state)) => *state,
+            _ => panic!("no state"),
+        }
+    }
+
+    /// The state after the last key
+    fn keys(&mut self, keys: &[&str]) -> Edited {
+        let msgs = self.0.keys(keys);
+        let state = msgs.iter().rev().find_map(|m| match m {
+            FromNeovim::Edited(state) => Some(state.as_ref().clone()),
+            _ => None,
+        });
+        state.unwrap_or_else(|| panic!("no state after {keys:?}: {msgs:?}"))
+    }
+
+    fn typed(text: &str, cursor: usize, typed: &str) -> Enter {
+        Enter {
+            text: text.into(),
+            cursor,
+            typed: Some(typed.into()),
+            from_insert: true,
+            ..Enter::default()
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn in_place_reports_text_cursor_and_selection() {
+    let (mut field, state) = InPlace::enter("one two\nañ 😀x", 7);
+    // Like Escape after typing: on the last typed character
+    assert_eq!((state.cursor, state.mode), (6, Mode::Normal));
+    assert_eq!((state.line, state.column), (1, 7));
+
+    let state = field.keys(&["0", "x"]);
+    assert_eq!((state.text.as_str(), state.cursor), ("ne two\nañ 😀x", 0));
+    let state = field.keys(&["f", "w", "v", "e"]);
+    assert_eq!(
+        (state.select, state.label.as_str()),
+        (Some((4, 6)), "VISUAL")
+    );
+    let state = field.keys(&["V"]);
+    assert_eq!(
+        (state.select, state.label.as_str()),
+        (Some((0, 6)), "V-LINE")
+    );
+    // The whole emoji
+    let state = field.keys(&["<Esc>", "G", "$", "h", "v"]);
+    assert_eq!(state.select, Some((11, 15)));
+    assert_eq!((state.line, state.column), (2, 4));
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_counts_registers_and_find_work() {
+    let (mut field, _) = InPlace::enter("a;b;c;d", 0);
+    assert_eq!(field.keys(&["f", ";", "x"]).text, "ab;c;d");
+    assert_eq!(field.keys(&["3", "p"]).text, "ab;;;;c;d");
+    assert_eq!(
+        field
+            .keys(&["0", "\"", "q", "y", "l", "$", "\"", "q", "2", "p"])
+            .text,
+        "ab;;;;c;daa"
+    );
+    assert_eq!(field.keys(&["0", "2", "d", "2", "l"]).text, ";;c;daa");
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_command_line_and_search() {
+    let (mut field, _) = InPlace::enter("one two one", 0);
+    let state = field.keys(&["/", "t", "w", "<CR>"]);
+    assert_eq!((state.cursor, state.mode), (4, Mode::Normal));
+    let keys: Vec<String> = ":s/one/x/g".chars().map(String::from).collect();
+    let mut keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    keys.push("<CR>");
+    assert_eq!(field.keys(&keys).text, "x two x");
+    // Cancelled
+    let state = field.keys(&[":", "q", CANCEL_KEY]);
+    assert_eq!((state.text.as_str(), state.mode), ("x two x", Mode::Normal));
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_typed_text_is_repeated_and_undone() {
+    let (mut field, _) = InPlace::enter("one two", 0);
+    let state = field.keys(&["c", "i", "w"]);
+    assert_eq!((state.text.as_str(), state.mode), (" two", Mode::Insert));
+    // The user types "né<x>" in the application
+    let state = field.enter_again(InPlace::typed("né<x> two", 6, "né<x>"));
+    assert_eq!((state.text.as_str(), state.cursor), ("né<x> two", 5));
+    assert_eq!(state.mode, Mode::Normal);
+    assert_eq!(field.keys(&["w", "."]).text, "né<x> né<x>");
+    assert_eq!(field.keys(&["u"]).text, "né<x> two");
+    assert_eq!(field.keys(&["u"]).text, "one two");
+    assert_eq!(field.keys(&["u"]).text, "one two");
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_count_repeats_what_was_typed() {
+    let (mut field, _) = InPlace::enter("x", 0);
+    field.keys(&["3", "i"]);
+    assert_eq!(
+        field.enter_again(InPlace::typed("abx", 2, "ab")).text,
+        "abababx"
+    );
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_field_wins_over_what_was_typed() {
+    let (mut field, _) = InPlace::enter("  x", 0);
+    // Neovim indents the new line, the application doesn't
+    field.keys(&["A"]);
+    let state = field.enter_again(InPlace::typed("  x\ny", 5, "\ny"));
+    assert_eq!((state.text.as_str(), state.cursor), ("  x\ny", 4));
+    assert_eq!(state.mode, Mode::Normal);
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_failed_change_is_undone() {
+    let (mut field, _) = InPlace::enter("one\ntwo", 0);
+    let before = field.keys(&["x"]);
+    field.keys(&["d", "d"]);
+    let state = field.enter_again(Enter {
+        text: before.text.clone(),
+        undo: Some(before.undo),
+        ..Enter::default()
+    });
+    assert_eq!((state.text, state.undo), (before.text, before.undo));
+    assert_eq!(field.keys(&["u"]).text, "one\ntwo");
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_another_field_has_no_undo_history() {
+    let (mut field, _) = InPlace::enter("one", 0);
+    field.keys(&["x"]);
+    let state = field.enter_again(Enter {
+        text: "two\n\n".into(),
+        fresh: true,
+        ..Enter::default()
+    });
+    assert_eq!(state.text, "two\n\n");
+    assert_eq!(field.keys(&["u"]).text, "two\n\n");
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_macros_are_recorded_and_played() {
+    let (mut field, _) = InPlace::enter("ab\ncd\nef", 0);
+    let state = field.keys(&["q", "a"]);
+    assert_eq!(state.recording, "a");
+    // Neovim moves by lines itself while recording
+    let state = field.keys(&["x", "j", "q"]);
+    assert_eq!((state.recording.as_str(), state.line), ("", 2));
+    assert_eq!(field.keys(&["@", "a"]).text, "b\nd\nef");
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_moves_where_the_application_says() {
+    let (mut field, _) = InPlace::enter("one\ntwo", 0);
+    let msgs = field.0.keys(&["v", "j"]);
+    assert!(msgs.contains(&FromNeovim::MoveRows {
+        by: 1,
+        again: false
+    }));
+    let events = field.0.nvim.move_cursor(Move::To(1, 1), Mode::Visual);
+    field.0.apply(events);
+    // The selection stays
+    assert_eq!(field.state().select, Some((0, 6)));
+    field.0.shutdown();
+}
+
+#[test]
+#[ignore]
+fn in_place_another_window_is_reported_and_closed() {
+    let (mut field, _) = InPlace::enter("one", 0);
+    let state = field.keys(&[":", "h", "e", "l", "p", "<CR>"]);
+    assert!(state.elsewhere);
+    let state = field.keys(&[":", "q", "<CR>"]);
+    assert_eq!((state.elsewhere, state.text.as_str()), (false, "one"));
+    field.0.shutdown();
 }

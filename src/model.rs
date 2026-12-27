@@ -4,7 +4,7 @@
 //! returns the side effects to perform. It does no I/O, so message sequences
 //! can be replayed in tests; `State::apply_effects` executes the effects.
 
-use crate::neovim::{FromNeovim, Mode};
+use crate::neovim::{Edited, FromNeovim, Mode};
 use crate::state::{BufferMirror, ImeState, NvimView, Screen, SentKey, SentKeys};
 
 /// Side effect requested by `Model::reduce`
@@ -27,6 +27,10 @@ pub enum Effect {
     WriteField(String),
     /// Forward a key to the application
     PassthroughKey(SentKey),
+    /// In-place editing: copy Neovim's state to the field
+    Edited(Box<Edited>),
+    /// In-place editing: move the cursor by rows on screen
+    MoveRows { by: i32, again: bool },
     /// Neovim exited: release grab, drop backend
     NvimExited,
 }
@@ -38,6 +42,8 @@ pub struct Model {
     pub view: NvimView,
     /// Keys sent to Neovim, awaiting `KeyProcessed`
     pub sent_keys: SentKeys,
+    /// Neovim gets the keys to edit in the field itself, with `ime` off
+    pub in_place: bool,
 }
 
 impl Model {
@@ -52,7 +58,7 @@ impl Model {
 
     /// Apply a Neovim message.
     pub fn reduce(&mut self, msg: FromNeovim) -> Vec<Effect> {
-        let enabled = self.ime.is_fully_enabled();
+        let enabled = self.ime.is_fully_enabled() || self.in_place;
         match msg {
             FromNeovim::Ready => vec![],
             FromNeovim::KeyProcessed { seq, pending } => {
@@ -118,6 +124,11 @@ impl Model {
                     vec![]
                 }
             },
+            FromNeovim::Edited(state) if self.in_place => vec![Effect::Edited(state)],
+            FromNeovim::MoveRows { by, again } if self.in_place => {
+                vec![Effect::MoveRows { by, again }]
+            }
+            FromNeovim::Edited(_) | FromNeovim::MoveRows { .. } => vec![],
             FromNeovim::CmdlineShow {
                 content,
                 pos,
@@ -181,6 +192,7 @@ impl Model {
             FromNeovim::NvimExited => {
                 self.reset();
                 self.ime.disable();
+                self.in_place = false;
                 // The mirrored screen belonged to the dead process; a respawned
                 // Neovim starts from scratch (otherwise it flashes on re-enable)
                 self.view.screen = Screen::default();

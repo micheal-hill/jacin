@@ -4,7 +4,7 @@
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
-use wayland_client::{QueueHandle, WEnum};
+use wayland_client::{Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
@@ -138,8 +138,14 @@ impl WaylandState {
 
     pub fn release_keyboard(&mut self) -> bool {
         if let Some(grab) = self.keyboard_grab.take() {
+            let backend = grab.backend().upgrade();
             grab.release();
             self.clear_modifiers();
+            // Now, and not at the end of this event loop iteration: a key that
+            // comes before the compositor knows is lost
+            if let Some(Err(e)) = backend.map(|backend| backend.flush()) {
+                log::debug!("[IM] Not flushed: {e}");
+            }
             true
         } else {
             false

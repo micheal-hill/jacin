@@ -8,6 +8,10 @@
 //! One JSON object per line. Requests: `{"id": 1, "do": "load"}` and
 //! `{"id": 2, "do": "write", "text": "..."}`. Answers carry the same id, see
 //! `Reply`. A request makes the ones before it void.
+//!
+//! To edit in the field itself (see `inplace.rs`), the helper also copies each
+//! change and the cursor to the field, says where they are in the window, and
+//! reports what the application changes (`Incoming::Changed`).
 
 use std::ffi::OsString;
 use std::io;
@@ -23,24 +27,70 @@ use crate::neovim::{ChildPipes, ReadStatus};
 /// How long to wait for each of the helper's answers. Keys are held meanwhile.
 pub const TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// The same for `Task::Enter`, which takes over a second for a long text
+pub const ENTER_TIMEOUT: Duration = Duration::from_millis(4000);
+
+/// x, y, width and height in the application's window
+pub type Area = [i32; 4];
+
+/// Where things are in the window
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    /// The part of the field that isn't scrolled away
+    pub field: Option<Area>,
+    /// The character at the cursor, if it can be seen
+    pub at: Option<Area>,
+}
+
+/// What the helper sends
+#[derive(Debug, Clone, PartialEq)]
+pub enum Incoming {
+    Answer(Task, Reply),
+    /// The application changed the text or moved the cursor
+    Changed {
+        text: String,
+        cursor: usize,
+    },
+    /// The field edited in place lost the focus
+    Gone,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
     /// The field's text, and the byte offset of the text cursor
     Loaded { text: String, cursor: usize },
+    /// The same for `Task::Enter`
+    Entered {
+        text: String,
+        cursor: usize,
+        place: Place,
+    },
+    /// The answer to `Task::Where`
+    Placed(Place),
+    /// The answer to `Task::Row`, with the horizontal position to keep
+    Moved { cursor: usize, x: i32 },
     /// Insert this now, over the text the helper has selected
     Insert(String),
     /// Delete the text the helper has selected
     Delete,
     /// Everything has been written
-    Done,
+    Done(Place),
     /// The field can't be read or written, and why
     Failed(String),
 }
 
 #[derive(Deserialize)]
 struct Answer {
-    id: u64,
+    id: Option<u64>,
     loaded: Option<String>,
+    entered: Option<String>,
+    changed: Option<String>,
+    #[serde(default)]
+    gone: bool,
+    x: Option<i32>,
+    #[serde(flatten)]
+    place: Place,
     #[serde(default)]
     cursor: usize,
     insert: Option<String>,
@@ -51,27 +101,52 @@ struct Answer {
     failed: Option<String>,
 }
 
-/// Parse a line. None if it isn't an answer (the text is not logged).
-fn parse(line: &[u8]) -> Option<(u64, Reply)> {
+/// A parsed line: an answer with its id, or something the helper reports by
+/// itself
+#[derive(Debug, PartialEq)]
+enum Line {
+    Answer(u64, Reply),
+    Event(Incoming),
+}
+
+/// Parse a line. None if it isn't valid (the text is not logged).
+fn parse(line: &[u8]) -> Option<Line> {
     let answer: Answer = serde_json::from_slice(line).ok()?;
+    let (cursor, place) = (answer.cursor, answer.place);
+    let text = answer.loaded.as_ref().or(answer.entered.as_ref());
+    if let Some(text) = text.or(answer.changed.as_ref())
+        && !text.is_char_boundary(cursor)
+    {
+        return None;
+    }
+    let Some(id) = answer.id else {
+        return match answer.changed {
+            Some(text) => Some(Line::Event(Incoming::Changed { text, cursor })),
+            None => answer.gone.then_some(Line::Event(Incoming::Gone)),
+        };
+    };
     let reply = if let Some(text) = answer.loaded {
-        if !text.is_char_boundary(answer.cursor) {
-            return None;
-        }
-        Reply::Loaded {
+        Reply::Loaded { text, cursor }
+    } else if let Some(text) = answer.entered {
+        Reply::Entered {
             text,
-            cursor: answer.cursor,
+            cursor,
+            place,
         }
     } else if let Some(text) = answer.insert {
         Reply::Insert(text)
     } else if answer.delete {
         Reply::Delete
     } else if answer.done {
-        Reply::Done
+        Reply::Done(place)
+    } else if let Some(x) = answer.x {
+        Reply::Moved { cursor, x }
+    } else if place.field.is_some() {
+        Reply::Placed(place)
     } else {
         Reply::Failed(answer.failed?)
     };
-    Some((answer.id, reply))
+    Some(Line::Answer(id, reply))
 }
 
 /// What the helper is doing
@@ -83,6 +158,26 @@ pub enum Task {
         text: String,
         close: bool,
     },
+    /// Start editing in the field itself
+    Enter,
+    /// Give the field this text, cursor and selection (byte offsets)
+    Sync(Content),
+    /// Where the field and the character at this offset are
+    Where(usize),
+    /// The offset `by` rows on screen further, closest to `x`
+    Row {
+        cursor: usize,
+        by: i32,
+        x: Option<i32>,
+    },
+}
+
+/// What a field holds, in byte offsets
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Content {
+    pub text: String,
+    pub cursor: usize,
+    pub select: Option<(usize, usize)>,
 }
 
 /// The request in progress and the ones that failed (no I/O)
@@ -104,6 +199,18 @@ impl Requests {
         let request = match &task {
             Task::Load => json!({"id": self.last_id, "do": "load"}),
             Task::Write { text, .. } => json!({"id": self.last_id, "do": "write", "text": text}),
+            Task::Enter => json!({"id": self.last_id, "do": "enter"}),
+            Task::Sync(Content {
+                text,
+                cursor,
+                select,
+            }) => {
+                json!({"id": self.last_id, "do": "sync", "text": text, "cursor": cursor, "select": select})
+            }
+            Task::Where(cursor) => json!({"id": self.last_id, "do": "where", "cursor": cursor}),
+            Task::Row { cursor, by, x } => {
+                json!({"id": self.last_id, "do": "row", "cursor": cursor, "by": by, "x": x})
+            }
         };
         self.task = Some(task);
         format!("{request}\n")
@@ -125,6 +232,11 @@ impl Requests {
             }
             _ => self.task.take(),
         }
+    }
+
+    /// Whether a request can be made without dropping one that matters
+    pub fn is_idle(&self) -> bool {
+        matches!(self.task, None | Some(Task::Where(_)))
     }
 
     pub fn task(&self) -> Option<&Task> {
@@ -229,6 +341,18 @@ impl FieldHelper {
         process.write(request.as_bytes())
     }
 
+    /// End editing in the field itself, with the cursor put `back` there. The
+    /// answer isn't waited for.
+    pub fn leave(&mut self, back: Option<usize>) {
+        self.requests.cancel();
+        let request = json!({"id": self.requests.last_id, "do": "leave", "back": back});
+        if let Some(process) = self.process.as_mut()
+            && let Err(e) = process.write(format!("{request}\n").as_bytes())
+        {
+            log::warn!("[FIELD] Write failed: {e}");
+        }
+    }
+
     pub fn flush(&mut self) {
         if let Some(process) = self.process.as_mut()
             && process.wants_write()
@@ -244,7 +368,7 @@ impl FieldHelper {
     }
 
     /// Read what the helper has sent: answers with the task they belong to
-    pub fn read(&mut self) -> (Vec<(Task, Reply)>, ReadStatus) {
+    pub fn read(&mut self) -> (Vec<Incoming>, ReadStatus) {
         let Some(process) = self.process.as_mut() else {
             return (Vec::new(), ReadStatus::Eof);
         };
@@ -258,11 +382,12 @@ impl FieldHelper {
         while let Some(end) = self.received.iter().position(|&byte| byte == b'\n') {
             let line: Vec<u8> = self.received.drain(..=end).collect();
             match parse(&line) {
-                Some((id, reply)) => {
+                Some(Line::Answer(id, reply)) => {
                     if let Some(task) = self.requests.accept(id, &reply) {
-                        answers.push((task, reply));
+                        answers.push(Incoming::Answer(task, reply));
                     }
                 }
+                Some(Line::Event(event)) => answers.push(event),
                 None => log::warn!("[FIELD] Unreadable answer ({} bytes)", line.len()),
             }
         }
@@ -298,7 +423,7 @@ mod tests {
         let loaded = r#"{"id": 3, "loaded": "añb", "cursor": 3}"#;
         assert_eq!(
             parse(loaded.as_bytes()),
-            Some((
+            Some(Line::Answer(
                 3,
                 Reply::Loaded {
                     text: "añb".into(),
@@ -312,11 +437,79 @@ mod tests {
                 Reply::Insert("x\ny".into()),
             ),
             (r#"{"id": 3, "delete": true}"#, Reply::Delete),
-            (r#"{"id": 3, "done": true}"#, Reply::Done),
+            (r#"{"id": 3, "done": true}"#, Reply::Done(Place::default())),
             (r#"{"id": 3, "failed": "no"}"#, Reply::Failed("no".into())),
         ] {
-            assert_eq!(parse(line.as_bytes()), Some((3, reply)));
+            assert_eq!(parse(line.as_bytes()), Some(Line::Answer(3, reply)));
         }
+    }
+
+    #[test]
+    fn in_place_answers_are_parsed() {
+        let place = Place {
+            field: Some([1, 2, 3, 4]),
+            at: None,
+        };
+        for (line, reply) in [
+            (
+                r#"{"id": 3, "entered": "a", "cursor": 1, "field": [1, 2, 3, 4], "at": null}"#,
+                Reply::Entered {
+                    text: "a".into(),
+                    cursor: 1,
+                    place,
+                },
+            ),
+            (
+                r#"{"id": 3, "done": true, "caret": true, "field": [1, 2, 3, 4], "at": null}"#,
+                Reply::Done(place),
+            ),
+            (
+                r#"{"id": 3, "field": [1, 2, 3, 4], "at": null}"#,
+                Reply::Placed(place),
+            ),
+            (
+                r#"{"id": 3, "cursor": 4, "x": 120}"#,
+                Reply::Moved { cursor: 4, x: 120 },
+            ),
+        ] {
+            assert_eq!(parse(line.as_bytes()), Some(Line::Answer(3, reply)));
+        }
+    }
+
+    #[test]
+    fn events_have_no_id() {
+        let changed = Incoming::Changed {
+            text: "añ".into(),
+            cursor: 3,
+        };
+        assert_eq!(
+            parse(r#"{"changed": "añ", "cursor": 3}"#.as_bytes()),
+            Some(Line::Event(changed))
+        );
+        assert_eq!(
+            parse(br#"{"gone": true}"#),
+            Some(Line::Event(Incoming::Gone))
+        );
+        assert_eq!(parse(r#"{"changed": "añ", "cursor": 2}"#.as_bytes()), None);
+    }
+
+    #[test]
+    fn asking_for_the_place_can_be_interrupted() {
+        let mut requests = Requests::default();
+        requests.start(Task::Where(0));
+        assert!(requests.is_idle());
+        let request = requests.start(Task::Sync(Content {
+            text: "a".into(),
+            cursor: 0,
+            select: Some((0, 1)),
+        }));
+        assert!(!requests.is_idle());
+        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(
+            request,
+            json!({"id": 2, "do": "sync", "text": "a", "cursor": 0, "select": [0, 1]})
+        );
+        assert_eq!(requests.accept(1, &Reply::Placed(Place::default())), None);
     }
 
     #[test]
@@ -347,7 +540,10 @@ mod tests {
 
         requests.start(write("x"));
         assert_eq!(requests.accept(2, &Reply::Delete), Some(write("x")));
-        assert_eq!(requests.accept(2, &Reply::Done), Some(write("x")));
+        assert_eq!(
+            requests.accept(2, &Reply::Done(Place::default())),
+            Some(write("x"))
+        );
         assert_eq!(requests.task(), None);
         assert_eq!(requests.accept(2, &Reply::Delete), None);
     }
@@ -374,7 +570,10 @@ mod tests {
             close: false,
         });
         assert!(requests.close_after_write());
-        assert_eq!(requests.accept(2, &Reply::Done), Some(write("x")));
+        assert_eq!(
+            requests.accept(2, &Reply::Done(Place::default())),
+            Some(write("x"))
+        );
     }
 
     #[test]
@@ -388,7 +587,7 @@ mod tests {
         assert!(!requests.has_failed("x"));
     }
 
-    fn read_all(helper: &mut FieldHelper) -> Vec<(Task, Reply)> {
+    fn read_all(helper: &mut FieldHelper) -> Vec<Incoming> {
         let mut answers = Vec::new();
         for _ in 0..200 {
             let (new, status) = helper.read();

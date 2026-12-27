@@ -6,6 +6,7 @@
 //! `next_message`, applying each one's events to the model before the next.
 //! Users manage their own Japanese input plugins inside Neovim.
 
+mod in_place;
 #[cfg(test)]
 mod integration_tests;
 mod keys;
@@ -30,9 +31,10 @@ use process::NvimProcess;
 use redraw::Redraw;
 use rpc::{Message, Rpc};
 
+pub use keys::CANCEL_KEY;
 pub use mode::Mode;
 pub use process::{NvimProcess as ChildPipes, ReadStatus};
-pub use protocol::{FromNeovim, GridCell, GridEvent, HlAttr, PumAnchor};
+pub use protocol::{Edited, Enter, FromNeovim, GridCell, GridEvent, HlAttr, Move, PumAnchor};
 pub use rpc::DecodeError;
 
 /// Keys queued beyond this are dropped (Neovim is not keeping up)
@@ -256,8 +258,27 @@ impl Neovim {
 
     /// Handle the held keys, after putting `reedit` in the buffer, if any
     pub fn release(&mut self, reedit: Option<Reedit>, mode: Mode) -> Vec<FromNeovim> {
-        let cmds = self.keys.release(reedit, &Ctx { mode });
+        let cmds = self.keys.release(reedit.map(Item::Reedit), &Ctx { mode });
         self.run(cmds)
+    }
+
+    /// Edit a field in place: normal mode with its text in the main buffer,
+    /// ahead of queued keys, which are no longer held. Answered with `Edited`,
+    /// as is each key from then on, until `reset`.
+    pub fn enter(&mut self, enter: Enter, mode: Mode) -> Vec<FromNeovim> {
+        let cmds = self.keys.release(Some(Item::Enter(enter)), &Ctx { mode });
+        self.run(cmds)
+    }
+
+    /// Answer `MoveRows`, ahead of the held keys
+    pub fn move_cursor(&mut self, to: Move, mode: Mode) -> Vec<FromNeovim> {
+        let cmds = self.keys.release(Some(Item::Move(to)), &Ctx { mode });
+        self.run(cmds)
+    }
+
+    /// Whether keys wait for `release`
+    pub fn is_held(&self) -> bool {
+        self.keys.is_held()
     }
 
     /// The text field holds `text` now
@@ -274,6 +295,11 @@ impl Neovim {
     /// Returns the seqs of dropped keys that haven't started.
     pub fn end_session(&mut self) -> Vec<u64> {
         self.keys.end_session()
+    }
+
+    /// Take the queued keys, with their seqs. Someone else handles them.
+    pub fn take_keys(&mut self) -> Vec<(u64, String)> {
+        self.keys.take_keys()
     }
 
     /// A key is being processed or queued
@@ -390,6 +416,30 @@ impl Neovim {
                 Cmd::Request(req) => self.send_key_request(req),
                 Cmd::SetMode(mode) => events.push(FromNeovim::ModeChange(mode)),
                 Cmd::Emit(event) => events.push(event),
+                Cmd::Feed(keys) => {
+                    self.unanswered += 1;
+                    self.request(
+                        "nvim_feedkeys",
+                        vec![keys.into(), "nt".into(), true.into()],
+                        Pending::Unanswered("nvim_feedkeys"),
+                    );
+                }
+                Cmd::MoveTo(row, col) => {
+                    self.unanswered += 1;
+                    self.request(
+                        "nvim_win_set_cursor",
+                        vec![0.into(), Value::Array(vec![(row + 1).into(), col.into()])],
+                        Pending::Unanswered("nvim_win_set_cursor"),
+                    );
+                }
+                Cmd::SetField(enter) => {
+                    self.unanswered += 1;
+                    self.request(
+                        "nvim_exec_lua",
+                        in_place::set_field(self.buffer(Buffer::Main), &enter),
+                        Pending::Unanswered("setting the field's text"),
+                    );
+                }
                 Cmd::SetText {
                     lines,
                     cursor: (row, col),
@@ -440,6 +490,10 @@ impl Neovim {
             Req::RegRecording => (
                 "nvim_call_function",
                 vec!["reg_recording".into(), Value::Array(vec![])],
+            ),
+            Req::State => (
+                "nvim_exec_lua",
+                in_place::get_state(self.buffer(Buffer::Main)),
             ),
         };
         self.request(method, params, Pending::Key(req));
@@ -552,6 +606,10 @@ fn key_reply(req: Req, result: Result<Value, Value>) -> Reply {
         }
         Req::BufLines(_) => Reply::Lines(strings(&value)),
         Req::RegRecording => Reply::Recording(value.as_str().unwrap_or("").to_string()),
+        Req::State => match in_place::parse_state(&value) {
+            Some(state) => Reply::State(Box::new(state)),
+            None => Reply::Err("unreadable state".into()),
+        },
     }
 }
 

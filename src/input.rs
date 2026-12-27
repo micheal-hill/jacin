@@ -91,7 +91,11 @@ impl State {
     /// A held key repeats only while Neovim keeps up: repeats are not queued
     /// behind keys still being processed
     pub(crate) fn handle_repeat_key(&mut self, key: u32) {
-        if self.nvim.as_ref().is_some_and(|nvim| nvim.is_busy()) {
+        if self
+            .nvim
+            .as_ref()
+            .is_some_and(|nvim| nvim.is_busy() || nvim.is_held())
+        {
             return;
         }
         self.handle_key(key, wl_keyboard::KeyState::Pressed);

@@ -286,9 +286,6 @@ pub fn create_shm_pool(
 
     let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
 
-    // Keep file alive by leaking it (pool owns the fd now)
-    std::mem::forget(file);
-
     Some((pool, mmap))
 }
 

@@ -75,6 +75,8 @@ struct PopupSurface {
 
 /// Unified popup window
 pub struct UnifiedPopup {
+    /// None while hidden. Sway (SwayFX 0.6.2) may crash if there is a popup
+    /// surface when an application with an active text field is killed.
     surfaces: Option<PopupSurface>,
     compositor: wayland_client::protocol::wl_compositor::WlCompositor,
     input_method: zwp_input_method_v2::ZwpInputMethodV2,
@@ -106,8 +108,6 @@ impl UnifiedPopup {
         mut mono_renderer: TextRenderer,
         focus: &config::Focus,
     ) -> Option<Self> {
-        let surfaces = Self::create_surfaces(compositor, input_method, qh);
-
         let cell_width = mono_renderer.measure_text(" ").max(1.0);
         let line_height = renderer.line_height().max(1.0);
         let normal = normal_ui_size(cell_width, line_height);
@@ -120,7 +120,7 @@ impl UnifiedPopup {
         let (pool, pool_data) = create_shm_pool(shm, qh, pool_bytes, "ime-unified-popup")?;
 
         Some(Self {
-            surfaces: Some(surfaces),
+            surfaces: None,
             compositor: compositor.clone(),
             input_method: input_method.clone(),
             pool,
@@ -179,7 +179,7 @@ impl UnifiedPopup {
             return;
         }
 
-        // Recreate surface pair if it was destroyed on hide
+        // The surface pair only exists while the popup is visible
         if self.surfaces.is_none() {
             self.surfaces = Some(Self::create_surfaces(
                 &self.compositor,

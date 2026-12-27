@@ -7,7 +7,7 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{Interest, Mode as Trigger};
 
 use crate::State;
-use crate::field::{self, Reply, Task};
+use crate::field::{self, Incoming, Reply, Task};
 use crate::model::Effect;
 use crate::neovim::{FromNeovim, Neovim, ReadStatus};
 use crate::reedit::Reedit;
@@ -16,6 +16,7 @@ use crate::ui::{Header, MAX_GRID_ROWS, PopupContent, Theme, popupmenu_float};
 
 /// evdev code of the BackSpace key, the same in every layout
 const KEY_BACKSPACE: u32 = 14;
+const KEY_ESC: u32 = 1;
 
 impl State {
     /// Common cleanup shared by toggle-off and deactivate:
@@ -39,6 +40,9 @@ impl State {
     pub(crate) fn set_ime_enabled(&mut self, enable: bool) -> bool {
         let was_enabled = self.model.ime.is_enabled();
         log::info!("[IME] Set enabled: {was_enabled} -> {enable}");
+
+        // Normal mode in the field uses the same Neovim
+        self.normal_mode_focus_changed();
 
         if enable && !was_enabled {
             // Respawn Neovim if it exited (e.g., after :q)
@@ -161,7 +165,7 @@ impl State {
         }
     }
 
-    fn request_field(&mut self, task: Task) {
+    pub(crate) fn request_field(&mut self, task: Task) {
         if !self.field.is_running()
             && let Err(e) = self.start_field_helper()
         {
@@ -196,7 +200,7 @@ impl State {
         }
     }
 
-    fn start_field_helper(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn start_field_helper(&mut self) -> anyhow::Result<()> {
         self.field.spawn()?;
         let Some(fd) = self.field.read_fd() else {
             return Ok(());
@@ -208,13 +212,18 @@ impl State {
                 return Ok(PostAction::Remove);
             }
             let (answers, status) = state.field.read();
-            for (task, reply) in answers {
-                state.handle_field_reply(task, reply);
+            for answer in answers {
+                match answer {
+                    Incoming::Answer(task, reply) => state.handle_field_reply(task, reply),
+                    Incoming::Changed { text, cursor } => state.field_changed(text, cursor),
+                    Incoming::Gone => state.leave_normal_mode(),
+                }
             }
             if status == ReadStatus::Eof {
                 log::warn!("[FIELD] The helper exited");
                 state.field.stop();
                 state.fail_field("its helper stopped");
+                state.restart_helper_later();
                 return Ok(PostAction::Remove);
             }
             Ok(PostAction::Continue)
@@ -223,14 +232,18 @@ impl State {
     }
 
     /// Give up when the next answer takes too long
-    fn watch_field_timeout(&mut self) {
+    pub(crate) fn watch_field_timeout(&mut self) {
         let step = self.field.requests.step();
-        let timer = Timer::from_duration(field::TIMEOUT);
+        let timer = Timer::from_duration(match self.field.requests.task() {
+            Some(Task::Enter) => field::ENTER_TIMEOUT,
+            _ => field::TIMEOUT,
+        });
         let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
             if state.field.requests.step() == step {
                 // It may be stuck: the next request starts another
                 state.field.stop();
                 state.fail_field("the app doesn't answer");
+                state.restart_helper_later();
             }
             TimeoutAction::Drop
         });
@@ -262,14 +275,11 @@ impl State {
                 self.watch_field_timeout();
             }
             (Task::Write { .. }, Reply::Delete) => {
-                self.wayland.send_virtual_key(SentKey {
-                    keycode: KEY_BACKSPACE,
-                    mods: Default::default(),
-                });
+                self.press_backspace();
                 self.watch_field_timeout();
             }
-            (Task::Write { close: true, .. }, Reply::Done) => self.end_ime(false),
-            (Task::Write { text, .. }, Reply::Done) => {
+            (Task::Write { close: true, .. }, Reply::Done(_)) => self.end_ime(false),
+            (Task::Write { text, .. }, Reply::Done(_)) => {
                 if let Some(nvim) = self.nvim.as_mut() {
                     nvim.written(text);
                 }
@@ -282,11 +292,20 @@ impl State {
                 self.show_message(format!("Not written: {why}"));
                 self.release_keys(None);
             }
-            (Task::Write { .. }, Reply::Loaded { .. }) => {}
+            (Task::Write { .. }, _) => {}
+            (task, reply) => self.handle_normal_mode_reply(task, reply),
         }
     }
 
-    fn release_keys(&mut self, reedit: Option<Reedit>) {
+    /// Delete what is selected in the field
+    pub(crate) fn press_backspace(&self) {
+        self.wayland.send_virtual_key(SentKey {
+            keycode: KEY_BACKSPACE,
+            mods: Default::default(),
+        });
+    }
+
+    pub(crate) fn release_keys(&mut self, reedit: Option<Reedit>) {
         let mode = self.model.view.mode;
         let Some(nvim) = self.nvim.as_mut() else {
             return;
@@ -330,12 +349,27 @@ impl State {
                     text,
                 } => self.wayland.replace_text(before, after, &text),
                 Effect::WriteField(text) => self.write_field(text, false),
+                Effect::PassthroughKey(key) if self.normal.states.is_active() => {
+                    let leave = key.keycode != KEY_ESC;
+                    self.normal.states.pass(key, leave);
+                    self.advance_normal_mode();
+                }
                 Effect::PassthroughKey(key) => self.wayland.send_virtual_key(key),
+                Effect::Edited(state) => {
+                    self.normal.states.edited(*state);
+                    self.advance_normal_mode();
+                    self.update_popup();
+                }
+                Effect::MoveRows { by, again } => {
+                    self.normal.states.move_rows(by, again);
+                    self.advance_normal_mode();
+                }
                 Effect::NvimExited => {
                     self.release_ime_resources();
                     self.field.requests.cancel();
                     self.field.closing = false;
                     self.nvim = None;
+                    self.normal.states.new_field();
                 }
             }
         }
@@ -543,6 +577,7 @@ impl State {
     pub(crate) fn flush_popup(&mut self) {
         if std::mem::take(&mut self.popup_dirty) {
             self.render_popup();
+            self.render_normal_mode();
         }
     }
 
