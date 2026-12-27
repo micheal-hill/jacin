@@ -214,12 +214,20 @@ mod tests {
         let Some(mut renderer) = TextRenderer::new_monospace_with_family(16.0, None) else {
             return;
         };
-        let room = renderer.measure_text("abcdef");
-        let mut fit = |text: &str, cursor| fit(text, cursor, room + 0.1, &mut renderer);
-        assert_eq!(fit("abcdef", None), ("abcdef".into(), None));
-        assert_eq!(fit("abcdefgh", None), ("abcde…".into(), None));
+        // The font may not be monospace, so how much is kept varies
+        let room = renderer.measure_text("mmmmmm") + 0.1;
+        let mut fit = |text: &str, cursor| {
+            let (kept, at) = fit(text, cursor, room, &mut renderer);
+            assert!(renderer.measure_text(&kept) <= room, "{kept} is too long");
+            (kept, at)
+        };
+        assert_eq!(fit("mmmmmm", None), ("mmmmmm".into(), None));
+        let (kept, _) = fit("mmmmmmmm", None);
+        assert!(kept.starts_with("mmm") && kept.ends_with('…'), "{kept}");
         // The cursor stays in view
-        assert_eq!(fit("/abcdefgh", Some(9)), ("defgh".into(), Some(5)));
+        let (kept, at) = fit("/mmmmmmmn", Some(9));
+        assert!(kept.ends_with("mmmn"), "{kept}");
+        assert_eq!(at, Some(kept.len()));
         assert_eq!(fit("/añb", Some(4)), ("/añb".into(), Some(4)));
     }
 
