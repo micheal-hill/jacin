@@ -15,17 +15,19 @@ use wayland_client::{Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1;
 
 use crate::State;
-use crate::field::{Reply, Task};
+use crate::field::{Arrow, Reply, Task};
 use crate::inplace::{InPlace, Step};
-use crate::neovim::{CANCEL_KEY, FromNeovim, Move};
+use crate::neovim::{CANCEL_KEY, FromNeovim, Mode, Move};
 use crate::state::SentKey;
-use crate::sway::{FromSway, Sway, Window};
+use crate::sway::{Focus, FromSway, Sway, Window};
 use crate::ui::{
     Overlay, TextRenderer, Theme, Toolbar, draw_block, draw_toolbar, toolbar_height, toolbar_place,
 };
 
 /// evdev code of the Escape key
 const KEY_ESC: u32 = 1;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
 /// How long a problem is shown
 const NOTICE_DURATION: Duration = Duration::from_secs(2);
 /// How often the positions are checked: the page may scroll
@@ -35,12 +37,15 @@ const WINDOW_CHECKS: u32 = 5;
 /// The application turned text input off because of where the cursor was put,
 /// if it happens this soon after
 const REACTION: Duration = Duration::from_millis(300);
+/// How long normal mode can be paused
+const MAX_PAUSE: Duration = Duration::from_secs(60);
 /// Pause before a helper that stopped is started again
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
-/// Why normal mode didn't start
+/// Why normal mode didn't start, or the popup didn't open
 #[derive(Debug, Clone, PartialEq)]
-enum Notice {
+pub enum Notice {
+    NoPopup,
     NoField,
     Other(String),
 }
@@ -81,6 +86,18 @@ impl Drawing {
     }
 }
 
+/// The field lost the focus, and normal mode goes on if it gets it back
+#[derive(Debug)]
+struct Pause {
+    since: Instant,
+    /// Sway's next answers that are about the time before the last change
+    outdated: u32,
+    /// Something other than a window had the focus
+    overlay: bool,
+    /// When the window was seen to have the focus again, without the field
+    back: Option<Instant>,
+}
+
 /// Everything about normal mode that isn't in the states
 #[derive(Default)]
 pub struct NormalMode {
@@ -94,6 +111,9 @@ pub struct NormalMode {
     moved: Option<Instant>,
     /// When it was put back because the application turned text input off
     put_back: Option<Instant>,
+    pause: Option<Pause>,
+    /// Go on only if it's the same field as before
+    only_same: bool,
     notice: Option<Notice>,
     /// Counts the notices, to tell whether a timer is outdated
     notices: u64,
@@ -182,20 +202,26 @@ impl State {
         match message {
             FromSway::NormalMode => self.normal_mode_key(),
             FromSway::WindowChanged => {
-                if self.normal.states.is_active() {
+                if self.normal.states.is_active() || self.normal.pause.is_some() {
                     self.request_window();
                 }
             }
-            FromSway::Window(window) => {
-                if self.normal.window != window {
-                    self.normal.window = window;
-                    self.update_popup();
-                }
-            }
+            FromSway::Focus(focus) if self.normal.pause.is_some() => self.end_pause(focus),
+            FromSway::Focus(focus) => self.set_window(match focus {
+                Focus::Window(window) => Some(window),
+                Focus::Nothing | Focus::Overlay => None,
+            }),
         }
     }
 
-    fn request_window(&mut self) {
+    fn set_window(&mut self, window: Option<Window>) {
+        if self.normal.window != window {
+            self.normal.window = window;
+            self.update_popup();
+        }
+    }
+
+    pub(crate) fn request_window(&mut self) {
         if let Some(sway) = self.normal.sway.as_mut() {
             sway.request_window();
         }
@@ -212,6 +238,9 @@ impl State {
         } else if self.normal.states.is_active() {
             self.push_key(CANCEL_KEY);
         } else {
+            if self.normal.pause.is_some() {
+                self.end_normal_mode();
+            }
             self.request_window();
             if let Err(notice) = self.start_normal_mode() {
                 self.show_notice(notice);
@@ -245,6 +274,7 @@ impl State {
             return Err(Notice::Other("Neovim doesn't start".into()));
         }
         self.normal.notice = None;
+        self.normal.only_same = false;
         self.normal.states.start();
         self.model.in_place = true;
         self.model.reset();
@@ -313,10 +343,88 @@ impl State {
         }
     }
 
+    /// End normal mode for good, also if it is paused
+    pub(crate) fn end_normal_mode(&mut self) {
+        self.leave_normal_mode();
+        self.normal.put_back = None;
+        self.normal.only_same = false;
+        self.normal.states.leave();
+        self.normal.states.new_field();
+        if self.normal.pause.take().is_some() {
+            self.update_popup();
+        }
+    }
+
+    /// The field lost the focus, for now without another one getting it.
+    /// Sway tells whether that's because of an overlay, such as the one that
+    /// selects a part of the screen: normal mode goes on afterwards.
+    fn pause_normal_mode(&mut self) {
+        self.drop_keys();
+        self.normal.states.pause();
+        self.model.in_place = false;
+        self.field.leave(None);
+        self.reset_ime_state();
+        self.normal.pause = Some(Pause {
+            since: Instant::now(),
+            outdated: 0,
+            overlay: false,
+            back: None,
+        });
+        self.ask_about_pause();
+        self.update_popup();
+    }
+
+    /// Ask Sway what has the focus now
+    fn ask_about_pause(&mut self) {
+        if let (Some(pause), Some(sway)) = (&mut self.normal.pause, &self.normal.sway) {
+            pause.outdated = sway.unanswered;
+        }
+        self.request_window();
+    }
+
+    /// Whether to go on, to wait, or to end normal mode
+    fn end_pause(&mut self, focus: Focus) {
+        let Some(pause) = self.normal.pause.as_mut() else {
+            return;
+        };
+        if pause.outdated > 0 {
+            pause.outdated -= 1;
+            return;
+        }
+        let id = self.normal.window.as_ref().map(|window| window.id);
+        match focus {
+            Focus::Overlay => {
+                pause.overlay = true;
+                pause.back = None;
+            }
+            Focus::Window(window) if Some(window.id) == id && pause.overlay => {
+                let back = *pause.back.get_or_insert_with(Instant::now);
+                self.set_window(Some(window));
+                if self.wayland.active {
+                    self.normal.pause = None;
+                    if self.start_normal_mode().is_ok() {
+                        self.normal.states.resume();
+                        self.normal.only_same = true;
+                    } else {
+                        self.end_normal_mode();
+                        self.update_popup();
+                    }
+                } else if back.elapsed() > REACTION {
+                    self.end_normal_mode();
+                }
+            }
+            _ => self.end_normal_mode(),
+        }
+    }
+
     /// The focus moved to another field, or out of one. Firefox also turns
     /// text input off while the cursor is on a mention: put it back then,
     /// and go on once text input is on again.
-    pub(crate) fn normal_mode_focus_changed(&mut self) {
+    pub(crate) fn normal_mode_focus_changed(&mut self, activated: bool) {
+        if self.normal.pause.is_some() {
+            self.ask_about_pause();
+            return;
+        }
         let recent = |at: Instant| at.elapsed() < REACTION;
         if self.normal.put_back.is_some_and(recent) {
             return; // `resume_normal_mode` follows
@@ -324,6 +432,11 @@ impl State {
         let moved = self.normal.moved.take().is_some_and(recent);
         let back = self.normal.states.back();
         let back = back.filter(|_| moved && !self.wayland.active);
+        let can_ask = self.normal.sway.is_some() && self.normal.window.is_some();
+        if back.is_none() && !activated && can_ask && self.normal.states.is_normal() {
+            self.pause_normal_mode();
+            return;
+        }
         self.leave_with_cursor(back);
         self.normal.put_back = back.map(|_| Instant::now());
         if back.is_none() {
@@ -342,7 +455,7 @@ impl State {
         self.model.view.set_transient_message(message.into());
     }
 
-    fn show_notice(&mut self, notice: Notice) {
+    pub(crate) fn show_notice(&mut self, notice: Notice) {
         log::info!("[INPLACE] {notice:?}");
         self.normal.notice = Some(notice);
         self.normal.notices += 1;
@@ -365,15 +478,24 @@ impl State {
                     text,
                     cursor,
                     place,
+                    same,
                 },
             ) => {
+                if std::mem::take(&mut self.normal.only_same) && !same {
+                    // What was typed meanwhile was meant for this field
+                    self.type_in_application();
+                    self.normal.states.new_field();
+                    return;
+                }
                 let enter = self.normal.states.entered(text, cursor, place);
                 self.enter_neovim(enter);
                 self.check_positions();
             }
             (Task::Enter, Reply::Failed(why)) => {
                 self.leave_normal_mode();
-                self.show_notice(Notice::Other(why));
+                if !std::mem::take(&mut self.normal.only_same) {
+                    self.show_notice(Notice::Other(why));
+                }
             }
             (Task::Sync(_), Reply::Insert(text)) => {
                 self.wayland.commit_string(&text);
@@ -381,6 +503,13 @@ impl State {
             }
             (Task::Sync(_), Reply::Delete) => {
                 self.press_backspace();
+                self.watch_field_timeout();
+            }
+            (Task::Sync(_), Reply::Press(arrow)) => {
+                self.press_key(match arrow {
+                    Arrow::Left => KEY_LEFT,
+                    Arrow::Right => KEY_RIGHT,
+                });
                 self.watch_field_timeout();
             }
             (Task::Sync(_), Reply::Done(place)) => {
@@ -475,6 +604,13 @@ impl State {
         let mut count = 0;
         let timer = Timer::from_duration(CHECK_INTERVAL);
         let inserted = self.loop_handle.insert_source(timer, move |_, _, state| {
+            let paused = state.normal.pause.as_ref().map(|pause| pause.since);
+            if paused.is_some_and(|since| since.elapsed() > MAX_PAUSE) {
+                state.end_normal_mode();
+            } else if paused.is_some() {
+                state.request_window();
+                return TimeoutAction::ToDuration(CHECK_INTERVAL);
+            }
             if !state.normal.states.is_active() {
                 state.normal.checking = false;
                 return TimeoutAction::Drop;
@@ -494,12 +630,26 @@ impl State {
         }
     }
 
+    /// Neovim's mode, or the last one while it doesn't have the keyboard
+    fn shown_mode(&self) -> Mode {
+        match self.normal.states.shown.as_ref() {
+            Some(shown) if !self.normal.states.is_normal() => shown.mode,
+            _ => self.model.view.mode,
+        }
+    }
+
     /// The toolbar's content, if it is shown
     fn toolbar(&self) -> Option<Toolbar> {
         let view = &self.model.view;
-        if !self.normal.states.is_normal() {
+        let Some(shown) = self.normal.states.shown.as_ref() else {
             let xwayland = self.normal.window.as_ref().is_some_and(|w| w.xwayland);
             let why = match self.normal.notice.as_ref()? {
+                Notice::NoPopup => {
+                    return Some(Toolbar {
+                        text: "Sway can't show the popup here now. Use normal mode instead".into(),
+                        ..Toolbar::default()
+                    });
+                }
                 Notice::NoField if xwayland => "this app uses X11, which isn't supported",
                 Notice::NoField => "no text field has the focus",
                 Notice::Other(why) => why,
@@ -508,8 +658,7 @@ impl State {
                 text: format!("No normal mode: {why}"),
                 ..Toolbar::default()
             });
-        }
-        let shown = self.normal.states.shown.as_ref()?;
+        };
         let (text, cursor) = match &view.cmdline {
             Some(line) => (line.text.clone(), Some(line.cursor_byte)),
             None if shown.elsewhere => ("Neovim shows another window. :q closes it".into(), None),
@@ -519,7 +668,7 @@ impl State {
             },
         };
         Some(Toolbar {
-            mode: view.mode,
+            mode: self.shown_mode(),
             label: match view.cmdline {
                 Some(_) => "COMMAND".into(),
                 None => shown.label.clone(),
@@ -533,6 +682,7 @@ impl State {
 
     pub(crate) fn render_normal_mode(&mut self) {
         let toolbar = self.toolbar();
+        let mode = self.shown_mode();
         let Some(drawing) = self.normal.drawing.as_mut() else {
             return;
         };
@@ -548,17 +698,16 @@ impl State {
             .map(|(output, _)| output);
         let theme = Theme::from_screen(&self.model.view.screen, 1.0);
         let [left, top, width, height] = window.area;
-        let place = self.normal.states.place;
+        let (field, at) = self.normal.states.place.in_window((width, height));
         let bar_height = toolbar_height(&drawing.renderer);
-        let (x, y, bar_width) = toolbar_place(place.field, (width, height), bar_height);
+        let (x, y, bar_width) = toolbar_place(field, (width, height), bar_height);
         let qh = &self.wayland.qh;
-        let mode = self.model.view.mode;
         if let Some(pixmap) = draw_toolbar(&toolbar, bar_width, &theme, &mut drawing.renderer) {
             drawing
                 .toolbar
                 .show(output, (left + x, top + y), pixmap, qh);
         }
-        match place.at.and_then(|at| draw_block(at, mode)) {
+        match at.and_then(|at| draw_block(at, mode)) {
             Some(([x, y], pixmap)) => {
                 drawing.block.show(output, (left + x, top + y), pixmap, qh);
             }

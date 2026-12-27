@@ -34,13 +34,33 @@ pub const ENTER_TIMEOUT: Duration = Duration::from_millis(4000);
 pub type Area = [i32; 4];
 
 /// Where things are in the window
-#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Place {
     /// The part of the field that isn't scrolled away
     pub field: Option<Area>,
     /// The character at the cursor, if it can be seen
     pub at: Option<Area>,
+    /// The application's window, and what almost fills it
+    pub around: Vec<Area>,
+}
+
+impl Place {
+    /// The field and the character, relative to the window as Sway sees it.
+    /// An application that draws its own shadow counts that too.
+    pub fn in_window(&self, size: (i32, i32)) -> (Option<Area>, Option<Area>) {
+        let is_window = |[_, _, width, height]: &&Area| {
+            (width - size.0).abs() <= 1 && (height - size.1).abs() <= 1
+        };
+        let [left, top, ..] = self
+            .around
+            .iter()
+            .find(is_window)
+            .copied()
+            .unwrap_or([0; 4]);
+        let inside = |[x, y, width, height]: Area| [x - left, y - top, width, height];
+        (self.field.map(inside), self.at.map(inside))
+    }
 }
 
 /// What the helper sends
@@ -65,6 +85,8 @@ pub enum Reply {
         text: String,
         cursor: usize,
         place: Place,
+        /// It is the field that was entered before
+        same: bool,
     },
     /// The answer to `Task::Where`
     Placed(Place),
@@ -74,10 +96,19 @@ pub enum Reply {
     Insert(String),
     /// Delete the text the helper has selected
     Delete,
+    /// Press this arrow key, so that the application scrolls to its cursor
+    Press(Arrow),
     /// Everything has been written
     Done(Place),
     /// The field can't be read or written, and why
     Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arrow {
+    Left,
+    Right,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +119,10 @@ struct Answer {
     changed: Option<String>,
     #[serde(default)]
     gone: bool,
+    #[serde(default)]
+    same: bool,
+    #[serde(default)]
+    hidden: bool,
     x: Option<i32>,
     #[serde(flatten)]
     place: Place,
@@ -96,6 +131,7 @@ struct Answer {
     insert: Option<String>,
     #[serde(default)]
     delete: bool,
+    press: Option<Arrow>,
     #[serde(default)]
     done: bool,
     failed: Option<String>,
@@ -132,16 +168,19 @@ fn parse(line: &[u8]) -> Option<Line> {
             text,
             cursor,
             place,
+            same: answer.same,
         }
     } else if let Some(text) = answer.insert {
         Reply::Insert(text)
     } else if answer.delete {
         Reply::Delete
+    } else if let Some(arrow) = answer.press {
+        Reply::Press(arrow)
     } else if answer.done {
         Reply::Done(place)
     } else if let Some(x) = answer.x {
         Reply::Moved { cursor, x }
-    } else if place.field.is_some() {
+    } else if place.field.is_some() || answer.hidden {
         Reply::Placed(place)
     } else {
         Reply::Failed(answer.failed?)
@@ -224,7 +263,7 @@ impl Requests {
         }
         self.step += 1;
         match (reply, &self.task) {
-            (Reply::Insert(_) | Reply::Delete, task) => task.clone(),
+            (Reply::Insert(_) | Reply::Delete | Reply::Press(_), task) => task.clone(),
             (Reply::Loaded { .. }, Some(Task::Write { .. })) => None,
             (Reply::Failed(_), Some(Task::Write { text, .. })) => {
                 self.failed = Some(text.clone());
@@ -437,6 +476,7 @@ mod tests {
                 Reply::Insert("x\ny".into()),
             ),
             (r#"{"id": 3, "delete": true}"#, Reply::Delete),
+            (r#"{"id": 3, "press": "left"}"#, Reply::Press(Arrow::Left)),
             (r#"{"id": 3, "done": true}"#, Reply::Done(Place::default())),
             (r#"{"id": 3, "failed": "no"}"#, Reply::Failed("no".into())),
         ] {
@@ -448,24 +488,29 @@ mod tests {
     fn in_place_answers_are_parsed() {
         let place = Place {
             field: Some([1, 2, 3, 4]),
-            at: None,
+            ..Place::default()
         };
         for (line, reply) in [
             (
-                r#"{"id": 3, "entered": "a", "cursor": 1, "field": [1, 2, 3, 4], "at": null}"#,
+                r#"{"id": 3, "entered": "a", "cursor": 1, "same": true, "field": [1, 2, 3, 4]}"#,
                 Reply::Entered {
                     text: "a".into(),
                     cursor: 1,
-                    place,
+                    place: place.clone(),
+                    same: true,
                 },
             ),
             (
                 r#"{"id": 3, "done": true, "caret": true, "field": [1, 2, 3, 4], "at": null}"#,
-                Reply::Done(place),
+                Reply::Done(place.clone()),
             ),
             (
                 r#"{"id": 3, "field": [1, 2, 3, 4], "at": null}"#,
                 Reply::Placed(place),
+            ),
+            (
+                r#"{"id": 3, "field": null, "at": null, "hidden": true}"#,
+                Reply::Placed(Place::default()),
             ),
             (
                 r#"{"id": 3, "cursor": 4, "x": 120}"#,
@@ -474,6 +519,23 @@ mod tests {
         ] {
             assert_eq!(parse(line.as_bytes()), Some(Line::Answer(3, reply)));
         }
+    }
+
+    #[test]
+    fn places_are_relative_to_the_window_without_its_shadow() {
+        let place = Place {
+            field: Some([110, 210, 50, 20]),
+            at: Some([115, 212, 8, 16]),
+            around: vec![[0, 0, 820, 620], [10, 12, 800, 600], [10, 40, 800, 572]],
+        };
+        assert_eq!(
+            place.in_window((800, 600)),
+            (Some([100, 198, 50, 20]), Some([105, 200, 8, 16]))
+        );
+        let as_is = (place.field, place.at);
+        assert_eq!(place.in_window((820, 620)), as_is);
+        // Such as while the window changes its size
+        assert_eq!(place.in_window((500, 500)), as_is);
     }
 
     #[test]

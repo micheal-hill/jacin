@@ -18,7 +18,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::State;
-use crate::normal_mode::bind_output;
+use crate::normal_mode::{Notice, bind_output};
 use crate::state::is_sensitive;
 
 // Dispatch for registry (required by registry_queue_init)
@@ -308,7 +308,18 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                 state.wayland.serial += 1;
 
                 let pending_deactivate = std::mem::take(&mut state.wayland.pending_deactivate);
-                let pending_activate = std::mem::take(&mut state.wayland.pending_activate);
+                let mut pending_activate = std::mem::take(&mut state.wayland.pending_activate);
+                // Sway doesn't say so when a field gets the focus back whose
+                // application didn't turn text input off meanwhile, such as
+                // IntelliJ. It does pass on what a focused field commits.
+                let unannounced = state.config.inplace.enabled
+                    && !pending_activate
+                    && !pending_deactivate
+                    && !state.wayland.active;
+                if unannounced {
+                    log::info!("IME activated without notice");
+                    pending_activate = true;
+                }
                 let content_type = state.wayland.pending_content_type.take();
                 let surrounding = state.wayland.pending_surrounding.take();
 
@@ -327,12 +338,17 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                 }
 
                 if pending_deactivate || pending_activate {
-                    state.normal_mode_focus_changed();
+                    state.normal_mode_focus_changed(pending_activate);
                 }
 
                 // Then process activate
                 if pending_activate {
                     state.wayland.active = true;
+                    state.wayland.unannounced = unannounced;
+                    if unannounced && state.model.ime.is_enabled() {
+                        state.model.ime.disable();
+                        state.show_notice(Notice::NoPopup);
+                    }
                 }
 
                 // The old field's text is not the new one's

@@ -28,6 +28,9 @@ pub struct WaylandState {
     pub serial: u32,
     /// Whether IME is active (text field focused)
     pub active: bool,
+    /// Sway didn't say that the field has the focus. It never shows our popup
+    /// then, but the rest works.
+    pub unannounced: bool,
     /// Virtual keyboard for clearing stuck modifier state after grab release
     pub virtual_keyboard: Option<ZwpVirtualKeyboardV1>,
     /// Whether the virtual keyboard has a keymap set (required before sending events)
@@ -115,6 +118,7 @@ impl WaylandState {
             keyboard_grab: None,
             serial: 0,
             active: false,
+            unannounced: false,
             virtual_keyboard: None,
             virtual_keyboard_ready: false,
             virtual_keymap_hash: 0,

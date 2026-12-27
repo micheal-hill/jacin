@@ -25,8 +25,18 @@ pub enum FromSway {
     NormalMode,
     /// A window was focused, moved, opened, ...
     WindowChanged,
-    /// The focused window (`request_window`)
-    Window(Option<Window>),
+    /// What has the focus (`request_window`)
+    Focus(Focus),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Focus {
+    Window(Window),
+    /// An empty workspace, or something else without a place
+    Nothing,
+    /// Something that isn't a window, such as a launcher or what selects a
+    /// part of the screen
+    Overlay,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -44,6 +54,8 @@ pub struct Window {
 pub struct Sway {
     stream: UnixStream,
     received: Vec<u8>,
+    /// Requests that Sway hasn't answered yet
+    pub unanswered: u32,
 }
 
 impl Sway {
@@ -53,6 +65,7 @@ impl Sway {
         let mut sway = Self {
             stream: UnixStream::connect(path)?,
             received: Vec::new(),
+            unanswered: 0,
         };
         sway.send(SUBSCRIBE, r#"["binding", "window"]"#)?;
         sway.stream.set_nonblocking(true)?;
@@ -63,10 +76,11 @@ impl Sway {
         self.stream.as_fd()
     }
 
-    /// Ask where the focused window is, answered with `FromSway::Window`
+    /// Ask where the focused window is, answered with `FromSway::Focus`
     pub fn request_window(&mut self) {
-        if let Err(e) = self.send(GET_TREE, "") {
-            log::warn!("[SWAY] Request failed: {e}");
+        match self.send(GET_TREE, "") {
+            Ok(()) => self.unanswered += 1,
+            Err(e) => log::warn!("[SWAY] Request failed: {e}"),
         }
     }
 
@@ -88,6 +102,9 @@ impl Sway {
         }
         let mut messages = Vec::new();
         while let Some((kind, payload)) = take_message(&mut self.received)? {
+            if kind == GET_TREE {
+                self.unanswered = self.unanswered.saturating_sub(1);
+            }
             messages.extend(parse(kind, &payload));
         }
         Ok(messages)
@@ -132,7 +149,7 @@ fn parse(kind: u32, payload: &[u8]) -> Option<FromSway> {
         }
         GET_TREE => {
             let tree: Value = serde_json::from_slice(payload).ok()?;
-            Some(FromSway::Window(focused_window(&tree)))
+            Some(FromSway::Focus(focus(&tree)))
         }
         _ => None,
     }
@@ -159,6 +176,14 @@ fn focused_window(tree: &Value) -> Option<Window> {
             xwayland: node["shell"].as_str() == Some("xwayland"),
         })
     })
+}
+
+fn focus(tree: &Value) -> Focus {
+    match focused_window(tree) {
+        Some(window) => Focus::Window(window),
+        None if focused(tree).is_some() => Focus::Nothing,
+        None => Focus::Overlay,
+    }
 }
 
 fn focused(node: &Value) -> Option<&Value> {
@@ -243,13 +268,9 @@ mod tests {
 
     #[test]
     fn an_empty_workspace_isnt_a_window() {
-        assert_eq!(
-            focused_window(&tree(json!({"id": 5, "focused": true}))),
-            None
-        );
-        assert_eq!(
-            focused_window(&tree(json!({"id": 5, "focused": false}))),
-            None
-        );
+        let focus = |focused: bool| focus(&tree(json!({"id": 5, "focused": focused})));
+        assert_eq!(focus(true), Focus::Nothing);
+        // Sway shows no focus at all while an overlay has the keyboard
+        assert_eq!(focus(false), Focus::Overlay);
     }
 }

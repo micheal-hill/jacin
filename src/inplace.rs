@@ -24,6 +24,9 @@ enum Phase {
     Entering,
     /// Neovim has the keyboard
     Normal,
+    /// The window lost the keyboard for a moment, such as to select a part of
+    /// the screen. The toolbar stays.
+    Paused,
 }
 
 /// What to do after the field has Neovim's latest state
@@ -85,7 +88,7 @@ pub struct InPlace {
 impl InPlace {
     /// Neovim has the keyboard, or is about to get it
     pub fn is_active(&self) -> bool {
-        self.phase != Phase::Typing
+        matches!(self.phase, Phase::Entering | Phase::Normal)
     }
 
     pub fn is_normal(&self) -> bool {
@@ -114,7 +117,16 @@ impl InPlace {
         self.phase = Phase::Entering;
     }
 
-    /// Start again where normal mode has just ended
+    /// Give up the keyboard, but keep what is shown
+    pub fn pause(&mut self) {
+        let shown = self.shown.take();
+        let place = std::mem::take(&mut self.place);
+        self.leave();
+        (self.shown, self.place) = (shown, place);
+        self.phase = Phase::Paused;
+    }
+
+    /// Start again where normal mode has just ended or paused
     pub fn resume(&mut self) {
         self.start();
         self.restoring = true;
@@ -388,6 +400,25 @@ mod tests {
             assert!(!enter.from_insert);
             assert_eq!((enter.fresh, enter.undo), (!same, same.then_some(7)));
         }
+    }
+
+    #[test]
+    fn a_pause_keeps_what_is_shown() {
+        let mut states = entered("one", 0);
+        states.edited(state("one", 2, Mode::Normal));
+        let shown = states.shown.clone();
+        assert!(shown.is_some());
+        states.pause();
+        assert!(!states.is_active());
+        assert_eq!(states.step(), None);
+        assert_eq!(states.shown, shown);
+        states.start();
+        states.resume();
+        assert!(states.is_active() && states.shown == shown);
+        let enter = states.entered("one".into(), 0, Place::default());
+        assert!(!enter.fresh && !enter.from_insert);
+        states.leave();
+        assert_eq!(states.shown, None);
     }
 
     #[test]

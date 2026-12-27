@@ -104,6 +104,8 @@ bindcode 66 nop jacin normal
 - **The key in normal mode** cancels a command or selection.
 - **`j` and `k`** follow the rows on screen, except with a count, in a macro, or in linewise visual mode.
 - **If a change can't be written,** the toolbar says why and Neovim gets the field's text again.
+- **An overlay that takes the keyboard,** such as `slurp` to select a part of the screen, only pauses normal mode, for up to a minute. The toolbar stays. Moving to another window or field ends it.
+- **The popup** can't open in a field that Sway didn't announce (IntelliJ, after switching windows). The toolbar says so.
 - **Without a usable field,** the toolbar says so for 2 seconds, and nothing else happens.
 
 ## Configuration
@@ -152,12 +154,12 @@ Set the environment variable `JACIN_FIELD_HELPER` to a command (split at spaces)
 | `{"id": 2, "do": "write", "text": "new text"}` | For each change, once the text to replace is selected: `{"id": 2, "insert": "text"}` or `{"id": 2, "delete": true}`. At the end: `{"id": 2, "done": true}` |
 | Any | `{"id": 1, "failed": "why"}` |
 
-Normal mode in the field needs more. `field` and `at` are the boxes `[x, y, width, height]` of the field and of the character at the cursor, relative to the window, or `null` if they can't be seen.
+Normal mode in the field needs more. `field` and `at` are the boxes `[x, y, width, height]` of the field and of the character at the cursor, relative to the application's window, or `null` if they can't be seen. With them, `around` can list the boxes of objects that may be the window as Sway sees it: jacin takes the one of that size, so a shadow that the application counts as part of its window doesn't shift anything. If nothing can be seen, the answer has `"hidden": true` instead.
 
 | Request | Answers |
 |---|---|
-| `{"do": "enter"}` | `{"entered": "text", "cursor": 0, "field": [...], "at": [...]}` |
-| `{"do": "sync", "text": "new text", "cursor": 0, "select": [0, 3]}` (`select` may be `null`) | `insert` and `delete` as for `write`, then `{"done": true, "field": [...], "at": [...]}` |
+| `{"do": "enter"}` | `{"entered": "text", "cursor": 0, "same": true, "field": [...], "at": [...]}`. `same`: it's the field that was entered before |
+| `{"do": "sync", "text": "new text", "cursor": 0, "select": [0, 3]}` (`select` may be `null`) | `insert` and `delete` as for `write`, and `{"press": "left"}` or `"right"` to have jacin press that arrow key. Then `{"done": true, "field": [...], "at": [...]}` |
 | `{"do": "where", "cursor": 0}` | `{"field": [...], "at": [...]}` |
 | `{"do": "row", "cursor": 0, "by": 1, "x": null}` | `{"cursor": 5, "x": 120}`: the position in another row on screen. `x` is passed back for the next one |
 | `{"do": "leave", "back": null}` (`back`: put the cursor there first) | `{"done": true}` |

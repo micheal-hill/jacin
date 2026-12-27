@@ -10,6 +10,7 @@ use crate::State;
 use crate::field::{self, Incoming, Reply, Task};
 use crate::model::Effect;
 use crate::neovim::{FromNeovim, Neovim, ReadStatus};
+use crate::normal_mode::Notice;
 use crate::reedit::Reedit;
 use crate::state::SentKey;
 use crate::ui::{Header, MAX_GRID_ROWS, PopupContent, Theme, popupmenu_float};
@@ -42,8 +43,13 @@ impl State {
         log::info!("[IME] Set enabled: {was_enabled} -> {enable}");
 
         // Normal mode in the field uses the same Neovim
-        self.normal_mode_focus_changed();
+        self.end_normal_mode();
 
+        if enable && !was_enabled && self.wayland.active && self.wayland.unannounced {
+            self.request_window();
+            self.show_notice(Notice::NoPopup);
+            return false;
+        }
         if enable && !was_enabled {
             // Respawn Neovim if it exited (e.g., after :q)
             if self.nvim.is_none() && !self.start_nvim() {
@@ -216,7 +222,7 @@ impl State {
                 match answer {
                     Incoming::Answer(task, reply) => state.handle_field_reply(task, reply),
                     Incoming::Changed { text, cursor } => state.field_changed(text, cursor),
-                    Incoming::Gone => state.leave_normal_mode(),
+                    Incoming::Gone => state.normal_mode_focus_changed(false),
                 }
             }
             if status == ReadStatus::Eof {
@@ -299,8 +305,13 @@ impl State {
 
     /// Delete what is selected in the field
     pub(crate) fn press_backspace(&self) {
+        self.press_key(KEY_BACKSPACE);
+    }
+
+    /// Press a key in the application (evdev code)
+    pub(crate) fn press_key(&self, keycode: u32) {
         self.wayland.send_virtual_key(SentKey {
-            keycode: KEY_BACKSPACE,
+            keycode,
             mods: Default::default(),
         });
     }
