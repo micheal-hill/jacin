@@ -99,7 +99,8 @@ bindcode 66 nop jacin normal
 ```
 
 - **Typing** stays in the application, and jacin gets no keys. The key starts normal mode; `i`, `ciw` and similar go back to typing. `.` repeats what was typed in the application.
-- **The toolbar** next to the field shows the mode, pending keys, `:` and `/`, messages, and the line and column. The block cursor is drawn on top of the application.
+- **The toolbar** above the field shows the mode, pending keys, `:` and `/`, messages, and the line and column. If it covers something, bind a second key to `nop jacin toolbar`: it moves the toolbar below the field, hides it, and puts it back above the field. `jacin toolbar` does the same.
+- **For a status bar,** `jacin watch` prints what the toolbar shows as a line of JSON, now and after every change, and `{}` when there's none. It has `output`, `mode`, `label`, `recording`, `text`, `cursor` and `position`. `text` is the unfinished command, what is typed after `:` and `/`, or a message. The block cursor is drawn on top of the application.
 - **`<CR>` and `<Esc>`** go to the application when no command is pending and nothing is selected. After `<CR>` you are typing again.
 - **The key in normal mode** cancels a command or selection.
 - **`j` and `k`** follow the rows on screen, except with a count, in a macro, or in linewise visual mode.
@@ -138,6 +139,7 @@ lines = 30                 # Neovim lines in focus mode
 
 [inplace]
 enabled = false            # Normal mode in the text field itself (needs Sway and a field helper)
+toolbar = "above"          # Where the toolbar is at first: "above" or "below" the field, or "hidden"
 ```
 
 All fields are optional. The values shown above for `[keybinds]`, `[behavior]`, and `[appearance]` are the defaults, except for `reedit` and `stash_register`, which are disabled by default.

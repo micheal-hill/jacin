@@ -15,6 +15,8 @@ use wayland_client::{Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1;
 
 use crate::State;
+use crate::config::ToolbarPosition;
+use crate::control::Watched;
 use crate::field::{Arrow, Reply, Task};
 use crate::inplace::{InPlace, Step};
 use crate::neovim::{CANCEL_KEY, FromNeovim, Mode, Move};
@@ -107,6 +109,8 @@ pub struct NormalMode {
     /// Outputs with their names
     pub outputs: Vec<(wl_output::WlOutput, String)>,
     pub drawing: Option<Drawing>,
+    /// Where the toolbar goes, until jacin ends
+    toolbar_position: ToolbarPosition,
     /// When the cursor was last moved
     moved: Option<Instant>,
     /// When it was put back because the application turned text input off
@@ -135,6 +139,7 @@ impl State {
             log::error!("[INPLACE] No connection to Sway: {e}. Normal mode is off");
             return;
         }
+        self.normal.toolbar_position = self.config.inplace.toolbar;
         self.keep_helper_running();
         log::info!("[INPLACE] Normal mode is available");
     }
@@ -201,6 +206,9 @@ impl State {
     fn handle_sway(&mut self, message: FromSway) {
         match message {
             FromSway::NormalMode => self.normal_mode_key(),
+            FromSway::MoveToolbar => {
+                self.move_toolbar();
+            }
             FromSway::WindowChanged => {
                 if self.normal.states.is_active() || self.normal.pause.is_some() {
                     self.request_window();
@@ -212,6 +220,31 @@ impl State {
                 Focus::Nothing | Focus::Overlay => None,
             }),
         }
+    }
+
+    /// Move the toolbar, in normal mode: otherwise the key would do something
+    /// that can't be seen. Positions that are the same here are skipped, such
+    /// as above and below a field that fills the window.
+    pub(crate) fn move_toolbar(&mut self) -> ToolbarPosition {
+        let old = self.normal.toolbar_position;
+        if self.toolbar().is_none() {
+            return old;
+        }
+        let mut new = old.next();
+        while new.next() != old && self.toolbar_place(new) == self.toolbar_place(old) {
+            new = new.next();
+        }
+        self.normal.toolbar_position = new;
+        self.update_popup();
+        new
+    }
+
+    /// Where the toolbar would be, relative to the window, if it isn't hidden
+    fn toolbar_place(&self, position: ToolbarPosition) -> Option<(i32, i32, u32)> {
+        let [_, _, width, height] = self.normal.window.as_ref()?.area;
+        let bar_height = toolbar_height(&self.normal.drawing.as_ref()?.renderer);
+        let (field, _) = self.normal.states.place.in_window((width, height));
+        toolbar_place(position, field, (width, height), bar_height)
     }
 
     fn set_window(&mut self, window: Option<Window>) {
@@ -683,13 +716,19 @@ impl State {
     pub(crate) fn render_normal_mode(&mut self) {
         let toolbar = self.toolbar();
         let mode = self.shown_mode();
+        let place = self.toolbar_place(self.normal.toolbar_position);
         let Some(drawing) = self.normal.drawing.as_mut() else {
             return;
         };
         let (Some(toolbar), Some(window)) = (toolbar, &self.normal.window) else {
+            self.watchers.send(&Watched::Off {});
             drawing.hide();
             return;
         };
+        self.watchers.send(&Watched::On {
+            output: &window.output,
+            toolbar: &toolbar,
+        });
         let output = self
             .normal
             .outputs
@@ -698,14 +737,15 @@ impl State {
             .map(|(output, _)| output);
         let theme = Theme::from_screen(&self.model.view.screen, 1.0);
         let [left, top, width, height] = window.area;
-        let (field, at) = self.normal.states.place.in_window((width, height));
-        let bar_height = toolbar_height(&drawing.renderer);
-        let (x, y, bar_width) = toolbar_place(field, (width, height), bar_height);
+        let (_, at) = self.normal.states.place.in_window((width, height));
         let qh = &self.wayland.qh;
-        if let Some(pixmap) = draw_toolbar(&toolbar, bar_width, &theme, &mut drawing.renderer) {
-            drawing
-                .toolbar
-                .show(output, (left + x, top + y), pixmap, qh);
+        let bar = place.and_then(|(x, y, bar_width)| {
+            let pixmap = draw_toolbar(&toolbar, bar_width, &theme, &mut drawing.renderer)?;
+            Some(((left + x, top + y), pixmap))
+        });
+        match bar {
+            Some((at, pixmap)) => drawing.toolbar.show(output, at, pixmap, qh),
+            None => drawing.toolbar.hide(),
         }
         match at.and_then(|at| draw_block(at, mode)) {
             Some(([x, y], pixmap)) => {

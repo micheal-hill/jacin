@@ -43,7 +43,9 @@ Usage: jacin [--clean]     Run the IME (--clean: Neovim without user config/plug
        jacin toggle        Turn the IME on or off
        jacin on | off      Turn the IME on / off
        jacin status        Print whether the IME is on
-       jacin focus         Show the whole Neovim screen, or back to the popup";
+       jacin focus         Show the whole Neovim screen, or back to the popup
+       jacin toolbar       Move the toolbar of normal mode in the field: above, below, hidden
+       jacin watch         Print what that toolbar shows, as a line of JSON per change";
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
@@ -65,6 +67,9 @@ fn main() -> anyhow::Result<()> {
                 }
             },
         }
+    }
+    if command == Some(control::Command::Watch) {
+        return control::watch();
     }
     if let Some(command) = command {
         match control::send(command) {
@@ -215,6 +220,7 @@ fn main() -> anyhow::Result<()> {
         popup_dirty: false,
         focus: false,
         normal,
+        watchers: Default::default(),
     };
 
     state.loop_signal = Some(event_loop.get_signal());
@@ -250,6 +256,11 @@ fn main() -> anyhow::Result<()> {
                         };
                         let enabled = state.model.ime.is_enabled();
                         let reply = match command {
+                            control::Command::Watch => {
+                                state.watchers.add(stream);
+                                continue;
+                            }
+                            control::Command::Toolbar => state.move_toolbar().as_str(),
                             // Whether jacin gets the keys
                             control::Command::Status => {
                                 control::reply(enabled || state.normal.states.is_active())
@@ -419,4 +430,5 @@ pub struct State {
     pub(crate) focus: bool,
     /// Vim editing in the text field itself
     pub(crate) normal: NormalMode,
+    pub(crate) watchers: control::Watchers,
 }

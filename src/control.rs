@@ -1,8 +1,11 @@
-//! Control socket: `jacin toggle|on|off|status` talk to the running jacin
+//! Control socket: `jacin toggle|on|off|status|...` talk to the running jacin
 //!
 //! The IME is turned on from outside because jacin holds no keyboard grab
 //! while it is off, so it cannot see a toggle key itself. One line is sent
 //! (`toggle`) and one line comes back (`on` / `off`, or `error: ...`).
+//!
+//! After `watch`, a line of JSON comes for every change of the toolbar, so
+//! that a status bar can show the same.
 
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -10,10 +13,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use serde::Serialize;
+
+use crate::ui::Toolbar;
 
 /// A client that doesn't send its line in time is dropped (the event loop
 /// waits for it)
 const READ_TIMEOUT: Duration = Duration::from_millis(100);
+/// How often `jacin watch` tries to reach jacin
+const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
@@ -23,6 +31,10 @@ pub enum Command {
     Status,
     /// Switch between the small popup and the whole Neovim screen
     Focus,
+    /// Move the toolbar of normal mode in the field
+    Toolbar,
+    /// Print what the toolbar shows, now and after every change
+    Watch,
 }
 
 impl Command {
@@ -33,6 +45,8 @@ impl Command {
             "off" => Some(Self::Off),
             "status" => Some(Self::Status),
             "focus" => Some(Self::Focus),
+            "toolbar" => Some(Self::Toolbar),
+            "watch" => Some(Self::Watch),
             _ => None,
         }
     }
@@ -44,6 +58,8 @@ impl Command {
             Self::Off => "off",
             Self::Status => "status",
             Self::Focus => "focus",
+            Self::Toolbar => "toolbar",
+            Self::Watch => "watch",
         }
     }
 
@@ -53,7 +69,7 @@ impl Command {
             Self::Toggle => !enabled,
             Self::On => true,
             Self::Off => false,
-            Self::Status | Self::Focus => enabled,
+            Self::Status | Self::Focus | Self::Toolbar | Self::Watch => enabled,
         }
     }
 }
@@ -93,6 +109,81 @@ pub fn send(command: Command) -> anyhow::Result<String> {
         bail!("no reply from jacin");
     }
     Ok(reply.to_string())
+}
+
+/// What `jacin watch` prints: `{}` while there's no toolbar
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Watched<'a> {
+    On {
+        /// The screen that the window is on
+        output: &'a str,
+        #[serde(flatten)]
+        toolbar: &'a Toolbar,
+    },
+    Off {},
+}
+
+/// The clients of `jacin watch`
+pub struct Watchers {
+    clients: Vec<UnixStream>,
+    /// What they were told last
+    line: String,
+}
+
+impl Default for Watchers {
+    fn default() -> Self {
+        Self {
+            clients: Vec::new(),
+            line: "{}\n".into(),
+        }
+    }
+}
+
+impl Watchers {
+    pub fn add(&mut self, client: UnixStream) {
+        if client.set_nonblocking(true).is_ok() && write_line(&client, &self.line) {
+            self.clients.push(client);
+        }
+    }
+
+    /// Tell them, if it's something new. One that is gone or doesn't read is
+    /// dropped: jacin never waits for it.
+    pub fn send(&mut self, watched: &Watched) {
+        let mut line = match serde_json::to_string(watched) {
+            Ok(line) => line,
+            Err(e) => return log::error!("[CONTROL] {e}"),
+        };
+        line.push('\n');
+        if line != self.line {
+            self.clients.retain(|client| write_line(client, &line));
+            self.line = line;
+        }
+    }
+}
+
+/// Whether all of it was written
+fn write_line(mut client: &UnixStream, line: &str) -> bool {
+    client.write_all(line.as_bytes()).is_ok()
+}
+
+/// Print what the toolbar shows, until nobody reads it. Waits for a jacin
+/// that isn't running, and goes on after a restart.
+pub fn watch() -> anyhow::Result<()> {
+    let path = socket_path()?;
+    let mut out = std::io::stdout();
+    loop {
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            writeln!(stream, "{}", Command::Watch.as_str())?;
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                writeln!(out, "{line}")?;
+                out.flush()?;
+            }
+            writeln!(out, "{{}}")?;
+            out.flush()?;
+        }
+        std::thread::sleep(RECONNECT_DELAY);
+    }
 }
 
 /// Listen on the control socket, refusing to start next to a running jacin
@@ -135,6 +226,8 @@ mod tests {
             Command::Off,
             Command::Status,
             Command::Focus,
+            Command::Toolbar,
+            Command::Watch,
         ] {
             assert_eq!(Command::parse(command.as_str()), Some(command));
         }
@@ -144,6 +237,51 @@ mod tests {
     #[test]
     fn focus_unset_is_an_error() {
         assert!(FOCUS_UNSET.starts_with(ERROR_PREFIX));
+    }
+
+    #[test]
+    fn watchers_hear_about_changes() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut lines = BufReader::new(client).lines();
+        let mut next = || lines.next().unwrap().unwrap();
+        let mut watchers = Watchers::default();
+        watchers.add(server);
+        assert_eq!(next(), "{}");
+
+        let toolbar = Toolbar {
+            label: "NORMAL".into(),
+            text: "2d".into(),
+            position: "1:4".into(),
+            ..Toolbar::default()
+        };
+        let on = Watched::On {
+            output: "eDP-1",
+            toolbar: &toolbar,
+        };
+        watchers.send(&on);
+        watchers.send(&on); // nothing new
+        watchers.send(&Watched::Off {});
+        let line: serde_json::Value = serde_json::from_str(&next()).unwrap();
+        assert_eq!(line["output"], "eDP-1");
+        assert_eq!(line["mode"], "Normal");
+        assert_eq!(line["label"], "NORMAL");
+        assert_eq!(line["text"], "2d");
+        assert_eq!(line["position"], "1:4");
+        assert_eq!(next(), "{}");
+    }
+
+    #[test]
+    fn watcher_that_is_gone_is_dropped() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut watchers = Watchers::default();
+        watchers.add(server);
+        drop(client);
+        let toolbar = Toolbar::default();
+        watchers.send(&Watched::On {
+            output: "eDP-1",
+            toolbar: &toolbar,
+        });
+        assert!(watchers.clients.is_empty());
     }
 
     #[test]

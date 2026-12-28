@@ -2,6 +2,7 @@
 //!
 //! Sway reports the bindings it runs, so `bindcode 66 nop jacin normal` is
 //! enough to hear about a key, without starting a program for each press.
+//! `nop jacin toolbar` moves the toolbar.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -9,8 +10,9 @@ use std::os::unix::net::UnixStream;
 
 use serde_json::Value;
 
-/// The binding's command, which does nothing in Sway
+/// The bindings' commands, which do nothing in Sway
 const NORMAL_MODE: &str = "nop jacin normal";
+const MOVE_TOOLBAR: &str = "nop jacin toolbar";
 
 const MAGIC: &[u8] = b"i3-ipc";
 const HEADER: usize = MAGIC.len() + 8;
@@ -23,6 +25,8 @@ const BINDING_EVENT: u32 = 0x8000_0005;
 pub enum FromSway {
     /// The key for normal mode was pressed
     NormalMode,
+    /// The key that moves the toolbar was pressed
+    MoveToolbar,
     /// A window was focused, moved, opened, ...
     WindowChanged,
     /// What has the focus (`request_window`)
@@ -145,7 +149,11 @@ fn parse(kind: u32, payload: &[u8]) -> Option<FromSway> {
         BINDING_EVENT => {
             let event: Value = serde_json::from_slice(payload).ok()?;
             let command = event["binding"]["command"].as_str()?;
-            (command.trim() == NORMAL_MODE).then_some(FromSway::NormalMode)
+            match command.trim() {
+                NORMAL_MODE => Some(FromSway::NormalMode),
+                MOVE_TOOLBAR => Some(FromSway::MoveToolbar),
+                _ => None,
+            }
         }
         GET_TREE => {
             let tree: Value = serde_json::from_slice(payload).ok()?;
@@ -235,6 +243,7 @@ mod tests {
             parse(BINDING_EVENT, event.to_string().as_bytes())
         };
         assert_eq!(event("nop jacin normal"), Some(FromSway::NormalMode));
+        assert_eq!(event("nop jacin toolbar"), Some(FromSway::MoveToolbar));
         assert_eq!(event("exec foot"), None);
     }
 

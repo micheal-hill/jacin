@@ -3,11 +3,13 @@
 //! What the toolbar shows (`Toolbar`) and where it goes (`toolbar_place`) are
 //! independent of each other.
 
+use serde::Serialize;
 use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
 
 use super::layout::{Rgba, mode_color, rgba};
 use super::text_render::{TextRenderer, draw_border};
 use super::theme::Theme;
+use crate::config::ToolbarPosition;
 use crate::field::Area;
 use crate::neovim::Mode;
 
@@ -21,7 +23,7 @@ const BLOCK_OPACITY: f32 = 0.45;
 /// Width of the block cursor where there's no character, for its height
 const EMPTY_CELL: f32 = 0.45;
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Toolbar {
     pub mode: Mode,
     /// Such as "NORMAL". Empty when only a message is shown.
@@ -39,22 +41,29 @@ pub fn toolbar_height(renderer: &TextRenderer) -> i32 {
     renderer.line_height().ceil() as i32 + 6
 }
 
-/// Position and width of the toolbar: right below the field, or above it if
-/// there's no room, or at the bottom of the window. Relative to the window.
-pub fn toolbar_place(field: Option<Area>, window: (i32, i32), height: i32) -> (i32, i32, u32) {
+/// Position and width of the toolbar, relative to the window, if it isn't
+/// hidden. If the field has no room on the wanted side, it's on the other
+/// side. Without a field, or room on either side, it's at the bottom of the
+/// window.
+pub fn toolbar_place(
+    position: ToolbarPosition,
+    field: Option<Area>,
+    window: (i32, i32),
+    height: i32,
+) -> Option<(i32, i32, u32)> {
     let bottom = (window.1 - height - GAP).max(0);
-    let [x, y, width, _] = field.unwrap_or([GAP, 0, window.0 - 2 * GAP, 0]);
+    let [x, y, width, field_height] = field.unwrap_or([GAP, 0, window.0 - 2 * GAP, 0]);
     let width = width.max(MIN_WIDTH).min(window.0).max(1);
     let x = x.min(window.0 - width).max(0);
-    let y = match field {
-        None => bottom,
-        Some([_, _, _, field_height]) if y + field_height + GAP + height <= window.1 => {
-            y + field_height + GAP
-        }
-        Some(_) if y - GAP - height >= 0 => y - GAP - height,
-        Some(_) => bottom,
+    let below = Some(y + field_height + GAP).filter(|y| y + height <= window.1);
+    let above = Some(y - GAP - height).filter(|&y| y >= 0);
+    let beside = match position {
+        ToolbarPosition::Above => above.or(below),
+        ToolbarPosition::Below => below.or(above),
+        ToolbarPosition::Hidden => return None,
     };
-    (x, y, width as u32)
+    let y = beside.filter(|_| field.is_some()).unwrap_or(bottom);
+    Some((x, y, width as u32))
 }
 
 pub fn draw_toolbar(
@@ -181,32 +190,48 @@ fn fill(pixmap: &mut Pixmap, [x, y, width, height]: [f32; 4], color: Color) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn toolbar_is_below_the_field() {
-        let place = toolbar_place(Some([100, 200, 600, 40]), (1000, 800), 24);
-        assert_eq!(place, (100, 244, 600));
+    const ABOVE: ToolbarPosition = ToolbarPosition::Above;
+    const BELOW: ToolbarPosition = ToolbarPosition::Below;
+
+    fn place(position: ToolbarPosition, field: Area) -> (i32, i32, u32) {
+        toolbar_place(position, Some(field), (1000, 800), 24).unwrap()
     }
 
     #[test]
-    fn toolbar_is_above_a_field_at_the_bottom() {
-        let place = toolbar_place(Some([100, 760, 600, 40]), (1000, 800), 24);
-        assert_eq!(place, (100, 732, 600));
+    fn toolbar_is_beside_the_field() {
+        assert_eq!(place(ABOVE, [100, 200, 600, 40]), (100, 172, 600));
+        assert_eq!(place(BELOW, [100, 200, 600, 40]), (100, 244, 600));
+    }
+
+    #[test]
+    fn toolbar_goes_to_the_other_side_without_room() {
+        assert_eq!(place(ABOVE, [100, 10, 600, 40]), (100, 54, 600));
+        assert_eq!(place(BELOW, [100, 760, 600, 40]), (100, 732, 600));
         // The field fills the window
-        let place = toolbar_place(Some([0, 0, 1000, 800]), (1000, 800), 24);
-        assert_eq!(place, (0, 772, 1000));
+        assert_eq!(place(ABOVE, [0, 0, 1000, 800]), (0, 772, 1000));
+        assert_eq!(place(BELOW, [0, 0, 1000, 800]), (0, 772, 1000));
     }
 
     #[test]
     fn toolbar_without_a_field_is_at_the_bottom_of_the_window() {
-        assert_eq!(toolbar_place(None, (1000, 800), 24), (4, 772, 992));
+        for position in [ABOVE, BELOW] {
+            let place = toolbar_place(position, None, (1000, 800), 24);
+            assert_eq!(place, Some((4, 772, 992)));
+        }
+    }
+
+    #[test]
+    fn toolbar_can_be_hidden() {
+        let field = Some([100, 200, 600, 40]);
+        let place = toolbar_place(ToolbarPosition::Hidden, field, (1000, 800), 24);
+        assert_eq!(place, None);
     }
 
     #[test]
     fn toolbar_for_a_narrow_field_stays_in_the_window() {
-        let place = toolbar_place(Some([900, 10, 90, 20]), (1000, 800), 24);
-        assert_eq!(place, (580, 34, 420));
-        let place = toolbar_place(Some([10, 10, 90, 20]), (200, 100), 24);
-        assert_eq!(place, (0, 34, 200));
+        assert_eq!(place(BELOW, [900, 10, 90, 20]), (580, 34, 420));
+        let place = toolbar_place(BELOW, Some([10, 10, 90, 20]), (200, 100), 24);
+        assert_eq!(place, Some((0, 34, 200)));
     }
 
     #[test]

@@ -65,6 +65,39 @@ impl Focus {
 pub struct InPlace {
     /// Default: false.
     pub enabled: bool,
+    /// Where the toolbar is at first. Sway's binding `nop jacin toolbar`
+    /// moves it. Default: "above".
+    pub toolbar: ToolbarPosition,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolbarPosition {
+    /// Above the field, or below it if there's no room
+    #[default]
+    Above,
+    /// Below the field, or above it if there's no room
+    Below,
+    /// Not shown. `jacin watch` tells a status bar the same.
+    Hidden,
+}
+
+impl ToolbarPosition {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Above => Self::Below,
+            Self::Below => Self::Hidden,
+            Self::Hidden => Self::Above,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Above => "above",
+            Self::Below => "below",
+            Self::Hidden => "hidden",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -221,6 +254,24 @@ mod tests {
     fn inplace() {
         let config: Config = toml::from_str("[inplace]\nenabled = true").unwrap();
         assert!(config.inplace.enabled);
+        assert_eq!(config.inplace.toolbar, ToolbarPosition::Above);
+        let config: Config = toml::from_str("[inplace]\ntoolbar = \"hidden\"").unwrap();
+        assert_eq!(config.inplace.toolbar, ToolbarPosition::Hidden);
+    }
+
+    #[test]
+    fn toolbar_positions_go_round() {
+        let first = ToolbarPosition::default();
+        let positions = [first, first.next(), first.next().next()];
+        assert_eq!(
+            positions,
+            [
+                ToolbarPosition::Above,
+                ToolbarPosition::Below,
+                ToolbarPosition::Hidden
+            ]
+        );
+        assert_eq!(positions[2].next(), first);
     }
 
     #[test]
