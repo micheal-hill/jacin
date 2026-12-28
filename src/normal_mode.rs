@@ -210,7 +210,8 @@ impl State {
                 self.move_toolbar();
             }
             FromSway::WindowChanged => {
-                if self.normal.states.is_active() || self.normal.pause.is_some() {
+                let paused = self.normal.pause.is_some();
+                if paused || self.normal.states.is_active() || self.typing_mode().is_some() {
                     self.request_window();
                 }
             }
@@ -474,6 +475,7 @@ impl State {
         self.normal.put_back = back.map(|_| Instant::now());
         if back.is_none() {
             self.normal.states.new_field();
+            self.update_popup();
         }
     }
 
@@ -692,13 +694,10 @@ impl State {
                 ..Toolbar::default()
             });
         };
-        let (text, cursor) = match &view.cmdline {
-            Some(line) => (line.text.clone(), Some(line.cursor_byte)),
-            None if shown.elsewhere => ("Neovim shows another window. :q closes it".into(), None),
-            None => match &view.transient_message {
-                Some(message) => (message.clone(), None),
-                None => (view.showcmd.clone(), None),
-            },
+        let (text, cursor) = if shown.elsewhere && view.cmdline.is_none() {
+            ("Neovim shows another window. :q closes it".into(), None)
+        } else {
+            self.command()
         };
         Some(Toolbar {
             mode: self.shown_mode(),
@@ -713,22 +712,62 @@ impl State {
         })
     }
 
+    /// The command or message to show, and the cursor in a command line
+    fn command(&self) -> (String, Option<usize>) {
+        let view = &self.model.view;
+        match (&view.cmdline, &view.transient_message) {
+            (Some(line), _) => (line.text.clone(), Some(line.cursor_byte)),
+            (None, Some(message)) => (message.clone(), None),
+            (None, None) => (view.showcmd.clone(), None),
+        }
+    }
+
+    /// What a status bar shows without the toolbar: the popup's mode, or
+    /// insert mode after normal mode in the same field
+    fn typing_mode(&self) -> Option<Toolbar> {
+        if !self.wayland.active || self.wayland.sensitive {
+            return None;
+        }
+        if self.model.ime.is_enabled() && self.wayland.keyboard_grab.is_some() {
+            let view = &self.model.view;
+            let (text, cursor) = self.command();
+            return Some(Toolbar {
+                mode: view.mode,
+                label: view.mode.label().into(),
+                recording: view.recording.clone(),
+                text,
+                cursor,
+                ..Toolbar::default()
+            });
+        }
+        self.normal.states.is_typing().then(|| Toolbar {
+            mode: Mode::Insert,
+            label: Mode::Insert.label().into(),
+            ..Toolbar::default()
+        })
+    }
+
     pub(crate) fn render_normal_mode(&mut self) {
         let toolbar = self.toolbar();
+        let watched = toolbar.clone().or_else(|| self.typing_mode());
+        match (&watched, &self.normal.window) {
+            (Some(toolbar), Some(window)) => self.watchers.send(&Watched::On {
+                output: &window.output,
+                toolbar,
+            }),
+            // Neovim's state follows
+            (None, _) if self.normal.states.is_active() => {}
+            _ => self.watchers.send(&Watched::Off {}),
+        }
         let mode = self.shown_mode();
         let place = self.toolbar_place(self.normal.toolbar_position);
         let Some(drawing) = self.normal.drawing.as_mut() else {
             return;
         };
         let (Some(toolbar), Some(window)) = (toolbar, &self.normal.window) else {
-            self.watchers.send(&Watched::Off {});
             drawing.hide();
             return;
         };
-        self.watchers.send(&Watched::On {
-            output: &window.output,
-            toolbar: &toolbar,
-        });
         let output = self
             .normal
             .outputs

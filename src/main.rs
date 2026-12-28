@@ -45,7 +45,7 @@ Usage: jacin [--clean]     Run the IME (--clean: Neovim without user config/plug
        jacin status        Print whether the IME is on
        jacin focus         Show the whole Neovim screen, or back to the popup
        jacin toolbar       Move the toolbar of normal mode in the field: above, below, hidden
-       jacin watch         Print what that toolbar shows, as a line of JSON per change";
+       jacin watch         Print the mode, command and position, as a line of JSON per change";
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();

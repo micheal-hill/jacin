@@ -44,6 +44,18 @@ impl Mode {
         })
     }
 
+    /// Such as "NORMAL", for the user
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Replace => "REPLACE",
+            Self::Normal | Self::OperatorPending => "NORMAL",
+            Self::Visual => "VISUAL",
+            Self::CmdLine => "COMMAND",
+            Self::Other => "",
+        }
+    }
+
     /// Mode from the `mode` field of `nvim_get_mode`
     pub fn from_get_mode(mode: &str) -> Self {
         match mode {

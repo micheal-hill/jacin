@@ -95,6 +95,11 @@ impl InPlace {
         self.phase == Phase::Normal
     }
 
+    /// The user went back to typing in a field where normal mode worked
+    pub fn is_typing(&self) -> bool {
+        self.phase == Phase::Typing && self.same_field
+    }
+
     pub fn cursor(&self) -> usize {
         self.field.cursor
     }
@@ -366,6 +371,23 @@ mod tests {
             ..state("abc", 2, Mode::Normal)
         });
         assert_eq!(session.step(), sync("abc", 2));
+    }
+
+    #[test]
+    fn typing_is_known_until_the_focus_moves() {
+        let mut session = InPlace::default();
+        assert!(!session.is_typing());
+        session.start();
+        assert!(!session.is_typing());
+        let mut session = entered("abc", 0);
+        assert!(!session.is_typing());
+        session.leave();
+        assert!(session.is_typing());
+        session.start();
+        assert!(!session.is_typing());
+        session.leave();
+        session.new_field();
+        assert!(!session.is_typing());
     }
 
     #[test]

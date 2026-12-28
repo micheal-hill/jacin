@@ -389,6 +389,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                 }
                 if state.wayland.sensitive {
                     state.leave_normal_mode();
+                    state.update_popup();
                 }
 
                 if state.wayland.active && state.model.ime.is_enabled() {
@@ -413,6 +414,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                         state.keyboard.pending_keymap = true;
                         state.keyboard.is_reactivation = true;
                         state.model.ime.start_enabling();
+                        state.request_window();
                     }
                 }
             }

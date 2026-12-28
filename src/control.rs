@@ -4,8 +4,8 @@
 //! while it is off, so it cannot see a toggle key itself. One line is sent
 //! (`toggle`) and one line comes back (`on` / `off`, or `error: ...`).
 //!
-//! After `watch`, a line of JSON comes for every change of the toolbar, so
-//! that a status bar can show the same.
+//! After `watch`, a line of JSON comes for every change of the mode or the
+//! toolbar, so that a status bar can show the same.
 
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -33,7 +33,7 @@ pub enum Command {
     Focus,
     /// Move the toolbar of normal mode in the field
     Toolbar,
-    /// Print what the toolbar shows, now and after every change
+    /// Print the mode and what the toolbar shows, now and after every change
     Watch,
 }
 
@@ -111,7 +111,7 @@ pub fn send(command: Command) -> anyhow::Result<String> {
     Ok(reply.to_string())
 }
 
-/// What `jacin watch` prints: `{}` while there's no toolbar
+/// What `jacin watch` prints: `{}` while there's nothing to show
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Watched<'a> {
@@ -167,7 +167,7 @@ fn write_line(mut client: &UnixStream, line: &str) -> bool {
     client.write_all(line.as_bytes()).is_ok()
 }
 
-/// Print what the toolbar shows, until nobody reads it. Waits for a jacin
+/// Print the mode and what the toolbar shows, until nobody reads it. Waits for a jacin
 /// that isn't running, and goes on after a restart.
 pub fn watch() -> anyhow::Result<()> {
     let path = socket_path()?;
