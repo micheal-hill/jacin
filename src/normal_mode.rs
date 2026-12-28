@@ -106,6 +106,8 @@ pub struct NormalMode {
     pub states: InPlace,
     sway: Option<Sway>,
     window: Option<Window>,
+    /// Name of the output that has the focus, or had it last
+    output: Option<String>,
     /// Outputs with their names
     pub outputs: Vec<(wl_output::WlOutput, String)>,
     pub drawing: Option<Drawing>,
@@ -170,6 +172,7 @@ impl State {
             }
         })?;
         self.normal.sway = Some(sway);
+        self.request_window();
         Ok(())
     }
 
@@ -210,16 +213,27 @@ impl State {
                 self.move_toolbar();
             }
             FromSway::WindowChanged => {
-                let paused = self.normal.pause.is_some();
-                if paused || self.normal.states.is_active() || self.typing_mode().is_some() {
-                    self.request_window();
-                }
+                self.request_window();
             }
-            FromSway::Focus(focus) if self.normal.pause.is_some() => self.end_pause(focus),
-            FromSway::Focus(focus) => self.set_window(match focus {
-                Focus::Window(window) => Some(window),
-                Focus::Nothing | Focus::Overlay => None,
-            }),
+            FromSway::Focus(focus) => {
+                let output = match &focus {
+                    Focus::Window(window) => Some(&window.output),
+                    Focus::Nothing(output) => Some(output),
+                    Focus::Overlay => None,
+                };
+                if output.is_some() && output != self.normal.output.as_ref() {
+                    self.normal.output = output.cloned();
+                    self.update_popup();
+                }
+                if self.normal.pause.is_some() {
+                    self.end_pause(focus);
+                    return;
+                }
+                self.set_window(match focus {
+                    Focus::Window(window) => Some(window),
+                    Focus::Nothing(_) | Focus::Overlay => None,
+                });
+            }
         }
     }
 
@@ -722,42 +736,43 @@ impl State {
         }
     }
 
-    /// What a status bar shows without the toolbar: the popup's mode, or
-    /// insert mode after normal mode in the same field
-    fn typing_mode(&self) -> Option<Toolbar> {
-        if !self.wayland.active || self.wayland.sensitive {
+    /// What a status bar shows: the mode that says where the next key goes,
+    /// with the toolbar's content. Everything that isn't jacin's is insert
+    /// mode, also without a text field. None until Neovim's mode is known.
+    fn watched(&self) -> Option<Toolbar> {
+        let toolbar = self.toolbar();
+        if toolbar.as_ref().is_some_and(|bar| !bar.label.is_empty()) {
+            return toolbar;
+        }
+        if self.normal.states.is_active() {
             return None;
         }
-        if self.model.ime.is_enabled() && self.wayland.keyboard_grab.is_some() {
-            let view = &self.model.view;
-            let (text, cursor) = self.command();
+        let notice = toolbar.map(|bar| bar.text);
+        if !self.model.ime.is_enabled() || self.wayland.keyboard_grab.is_none() {
             return Some(Toolbar {
-                mode: view.mode,
-                label: view.mode.label().into(),
-                recording: view.recording.clone(),
-                text,
-                cursor,
+                mode: Mode::Insert,
+                label: Mode::Insert.label().into(),
+                text: notice.unwrap_or_default(),
                 ..Toolbar::default()
             });
         }
-        self.normal.states.is_typing().then(|| Toolbar {
-            mode: Mode::Insert,
-            label: Mode::Insert.label().into(),
+        // The popup
+        let view = &self.model.view;
+        let (text, cursor) = notice.map_or_else(|| self.command(), |notice| (notice, None));
+        Some(Toolbar {
+            mode: view.mode,
+            label: view.mode.label().into(),
+            recording: view.recording.clone(),
+            text,
+            cursor,
             ..Toolbar::default()
         })
     }
 
     pub(crate) fn render_normal_mode(&mut self) {
         let toolbar = self.toolbar();
-        let watched = toolbar.clone().or_else(|| self.typing_mode());
-        match (&watched, &self.normal.window) {
-            (Some(toolbar), Some(window)) => self.watchers.send(&Watched::On {
-                output: &window.output,
-                toolbar,
-            }),
-            // Neovim's state follows
-            (None, _) if self.normal.states.is_active() => {}
-            _ => self.watchers.send(&Watched::Off {}),
+        if let (Some(toolbar), Some(output)) = (&self.watched(), &self.normal.output) {
+            self.watchers.send(&Watched { output, toolbar });
         }
         let mode = self.shown_mode();
         let place = self.toolbar_place(self.normal.toolbar_position);

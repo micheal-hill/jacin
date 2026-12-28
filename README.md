@@ -100,7 +100,7 @@ bindcode 66 nop jacin normal
 
 - **Typing** stays in the application, and jacin gets no keys. The key starts normal mode; `i`, `ciw` and similar go back to typing. `.` repeats what was typed in the application.
 - **The toolbar** above the field shows the mode, pending keys, `:` and `/`, messages, and the line and column. If it covers something, bind a second key to `nop jacin toolbar`: it moves the toolbar below the field, hides it, and puts it back above the field. `jacin toolbar` does the same.
-- **For a status bar,** `jacin watch` prints what the toolbar shows as a line of JSON, now and after every change. It also tells about insert mode after normal mode, until the focus leaves the field, and about the popup's mode. Otherwise it prints `{}`. It has `output`, `mode`, `label`, `recording`, `text`, `cursor` and `position`. `text` is the unfinished command, what is typed after `:` and `/`, or a message. The block cursor is drawn on top of the application.
+- **For a status bar,** `jacin watch` prints what the toolbar shows as a line of JSON, now and after every change. It also tells the popup's mode, and insert mode whenever keys go to the application, with or without a text field. It prints `{}` while jacin isn't running. It has `output`, `mode`, `label`, `recording`, `text`, `cursor` and `position`. `text` is the unfinished command, what is typed after `:` and `/`, or a message. The block cursor is drawn on top of the application.
 - **`<CR>` and `<Esc>`** go to the application when no command is pending and nothing is selected. After `<CR>` you are typing again.
 - **The key in normal mode** cancels a command or selection.
 - **`j` and `k`** follow the rows on screen, except with a count, in a macro, or in linewise visual mode.

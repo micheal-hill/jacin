@@ -56,7 +56,6 @@ impl State {
                 return false;
             }
             self.model.ime.start_enabling();
-            self.request_window(); // for `jacin watch`
             if !self.wayland.active {
                 // Takes effect when a text field is focused (Activate)
                 log::debug!("[IME] Enabled with no text field focused");

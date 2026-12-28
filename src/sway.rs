@@ -18,6 +18,7 @@ const MAGIC: &[u8] = b"i3-ipc";
 const HEADER: usize = MAGIC.len() + 8;
 const SUBSCRIBE: u32 = 2;
 const GET_TREE: u32 = 4;
+const WORKSPACE_EVENT: u32 = 0x8000_0000;
 const WINDOW_EVENT: u32 = 0x8000_0003;
 const BINDING_EVENT: u32 = 0x8000_0005;
 
@@ -27,7 +28,7 @@ pub enum FromSway {
     NormalMode,
     /// The key that moves the toolbar was pressed
     MoveToolbar,
-    /// A window was focused, moved, opened, ...
+    /// A window or workspace was focused, moved, opened, ...
     WindowChanged,
     /// What has the focus (`request_window`)
     Focus(Focus),
@@ -36,8 +37,9 @@ pub enum FromSway {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Focus {
     Window(Window),
-    /// An empty workspace, or something else without a place
-    Nothing,
+    /// An empty workspace, on the output with this name, or something else
+    /// without a place
+    Nothing(String),
     /// Something that isn't a window, such as a launcher or what selects a
     /// part of the screen
     Overlay,
@@ -71,7 +73,7 @@ impl Sway {
             received: Vec::new(),
             unanswered: 0,
         };
-        sway.send(SUBSCRIBE, r#"["binding", "window"]"#)?;
+        sway.send(SUBSCRIBE, r#"["binding", "window", "workspace"]"#)?;
         sway.stream.set_nonblocking(true)?;
         Ok(sway)
     }
@@ -145,7 +147,12 @@ fn take_message(received: &mut Vec<u8>) -> io::Result<Option<(u32, Vec<u8>)>> {
 
 fn parse(kind: u32, payload: &[u8]) -> Option<FromSway> {
     match kind {
-        WINDOW_EVENT => Some(FromSway::WindowChanged),
+        WORKSPACE_EVENT => Some(FromSway::WindowChanged),
+        WINDOW_EVENT => {
+            let event: Value = serde_json::from_slice(payload).ok()?;
+            // Some programs change their title all the time
+            (event["change"].as_str() != Some("title")).then_some(FromSway::WindowChanged)
+        }
         BINDING_EVENT => {
             let event: Value = serde_json::from_slice(payload).ok()?;
             let command = event["binding"]["command"].as_str()?;
@@ -187,9 +194,12 @@ fn focused_window(tree: &Value) -> Option<Window> {
 }
 
 fn focus(tree: &Value) -> Focus {
-    match focused_window(tree) {
-        Some(window) => Focus::Window(window),
-        None if focused(tree).is_some() => Focus::Nothing,
+    if let Some(window) = focused_window(tree) {
+        return Focus::Window(window);
+    }
+    let outputs = tree["nodes"].as_array().into_iter().flatten();
+    match outputs.into_iter().find(|output| focused(output).is_some()) {
+        Some(output) => Focus::Nothing(output["name"].as_str().unwrap_or_default().into()),
         None => Focus::Overlay,
     }
 }
@@ -247,6 +257,16 @@ mod tests {
         assert_eq!(event("exec foot"), None);
     }
 
+    #[test]
+    fn a_new_title_doesnt_count() {
+        let event = |change: &str| {
+            let event = json!({"change": change, "container": {}});
+            parse(WINDOW_EVENT, event.to_string().as_bytes())
+        };
+        assert_eq!(event("focus"), Some(FromSway::WindowChanged));
+        assert_eq!(event("title"), None);
+    }
+
     fn tree(focused: Value) -> Value {
         json!({"nodes": [
             {"name": "A", "rect": {"x": 0, "y": 0, "width": 800, "height": 600}, "nodes": []},
@@ -278,7 +298,7 @@ mod tests {
     #[test]
     fn an_empty_workspace_isnt_a_window() {
         let focus = |focused: bool| focus(&tree(json!({"id": 5, "focused": focused})));
-        assert_eq!(focus(true), Focus::Nothing);
+        assert_eq!(focus(true), Focus::Nothing("B".into()));
         // Sway shows no focus at all while an overlay has the keyboard
         assert_eq!(focus(false), Focus::Overlay);
     }

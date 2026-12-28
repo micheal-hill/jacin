@@ -111,17 +111,13 @@ pub fn send(command: Command) -> anyhow::Result<String> {
     Ok(reply.to_string())
 }
 
-/// What `jacin watch` prints: `{}` while there's nothing to show
+/// What `jacin watch` prints
 #[derive(Serialize)]
-#[serde(untagged)]
-pub enum Watched<'a> {
-    On {
-        /// The screen that the window is on
-        output: &'a str,
-        #[serde(flatten)]
-        toolbar: &'a Toolbar,
-    },
-    Off {},
+pub struct Watched<'a> {
+    /// The screen that has the focus
+    pub output: &'a str,
+    #[serde(flatten)]
+    pub toolbar: &'a Toolbar,
 }
 
 /// The clients of `jacin watch`
@@ -254,20 +250,22 @@ mod tests {
             position: "1:4".into(),
             ..Toolbar::default()
         };
-        let on = Watched::On {
+        let mut watched = Watched {
             output: "eDP-1",
             toolbar: &toolbar,
         };
-        watchers.send(&on);
-        watchers.send(&on); // nothing new
-        watchers.send(&Watched::Off {});
+        watchers.send(&watched);
+        watchers.send(&watched); // nothing new
+        watched.output = "DP-1";
+        watchers.send(&watched);
         let line: serde_json::Value = serde_json::from_str(&next()).unwrap();
         assert_eq!(line["output"], "eDP-1");
         assert_eq!(line["mode"], "Normal");
         assert_eq!(line["label"], "NORMAL");
         assert_eq!(line["text"], "2d");
         assert_eq!(line["position"], "1:4");
-        assert_eq!(next(), "{}");
+        let line: serde_json::Value = serde_json::from_str(&next()).unwrap();
+        assert_eq!(line["output"], "DP-1");
     }
 
     #[test]
@@ -277,7 +275,7 @@ mod tests {
         watchers.add(server);
         drop(client);
         let toolbar = Toolbar::default();
-        watchers.send(&Watched::On {
+        watchers.send(&Watched {
             output: "eDP-1",
             toolbar: &toolbar,
         });
